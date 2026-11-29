@@ -140,10 +140,13 @@ func (s *PatternTransferService) refreshDevicePatternFiles(device model.Device, 
 		if err := tx.Unscoped().Where("device_id = ?", device.ID).Delete(&model.DevicePatternFile{}).Error; err != nil {
 			return err
 		}
-		if len(records) == 0 {
-			return nil
+		if len(records) > 0 {
+			if err := tx.Create(&records).Error; err != nil {
+				return err
+			}
 		}
-		return tx.Create(&records).Error
+		return tx.Model(&model.Device{}).Where("id = ?", device.ID).
+			UpdateColumn("pattern_list_updated_at", time.Now()).Error
 	}); err != nil {
 		return nil, err
 	}
@@ -1006,4 +1009,8 @@ func PurgeDeletedDevicePatternFiles(db *gorm.DB) {
 	if total > 0 {
 		log.Printf("Purged %d deleted device pattern file rows", total)
 	}
+}
+
+func isPatternTransferBusy(err error) bool {
+	return errors.Is(err, ErrPatternTransferBusy) || (err != nil && strings.Contains(strings.ToLower(err.Error()), "pattern transfer busy"))
 }

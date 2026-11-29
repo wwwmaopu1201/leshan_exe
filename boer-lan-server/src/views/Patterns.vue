@@ -139,13 +139,14 @@
           placeholder="选择设备"
           filterable
           style="width: 240px;"
-          @change="handleDeviceFileSearch"
+
         >
           <el-option
             v-for="item in deviceOptions"
             :key="item.id"
             :label="item.name"
             :value="item.id"
+            @click.native="selectDeviceFiles(item.id)"
           />
         </el-select>
         <el-input
@@ -177,18 +178,9 @@
       <div class="action-row action-row--device">
         <div class="soft-note">
           <i class="el-icon-monitor"></i>
-          <span>查询按钮只读取服务器缓存；需要读取设备实时列表时请点“实时读取设备”。</span>
+          <span>点击设备名称获取最新列表。最后成功更新时间：{{ deviceFilesLastUpdatedAt || '尚未获取' }}</span>
         </div>
         <div class="action-group">
-          <el-button
-            type="warning"
-            icon="el-icon-refresh-right"
-            :disabled="!deviceFileQuery.deviceId"
-            :loading="refreshingDeviceFiles"
-            @click="refreshDeviceFiles"
-          >
-            实时读取设备
-          </el-button>
           <el-button
             type="primary"
             icon="el-icon-upload2"
@@ -675,7 +667,6 @@ export default {
       uploading: false,
       saving: false,
       deviceFileLoading: false,
-      refreshingDeviceFiles: false,
       downloadingToDevice: false,
       uploadingFromDevice: false,
       downloadQueueLoading: false,
@@ -689,6 +680,9 @@ export default {
       patternTypeOptions: [],
       deviceOptions: [],
       deviceFileList: [],
+      deviceFilesLastUpdatedAt: '',
+      deviceFilesRequest: 0,
+      refreshingDeviceIds: [],
       deviceFileSelectedRows: [],
       downloadQueueList: [],
       uploadQueueList: [],
@@ -867,7 +861,11 @@ export default {
       this.fetchDeviceFileList()
     },
     async fetchDeviceFileList() {
+      const generation = ++this.deviceFilesRequest
+      const deviceId = this.deviceFileQuery.deviceId
       if (!this.deviceFileQuery.deviceId) {
+        this.deviceFilesLastUpdatedAt = ''
+        this.deviceFileLoading = false
         this.deviceFileList = []
         this.deviceFilePagination.total = 0
         return
@@ -884,40 +882,41 @@ export default {
             pageSize: this.deviceFilePagination.pageSize
           }
         })
+        if (generation !== this.deviceFilesRequest || deviceId !== this.deviceFileQuery.deviceId) return
+        this.deviceFilesLastUpdatedAt = res.data?.lastUpdatedAt ? new Date(res.data.lastUpdatedAt).toLocaleString() : ''
         if (res.code === 0) {
           this.deviceFileList = Array.isArray(res.data?.list) ? res.data.list : []
           this.deviceFilePagination.total = Number(res.data?.total || 0)
         }
       } catch (error) {
+        if (generation !== this.deviceFilesRequest) return
         console.error('加载设备花型文件失败', error)
         this.$message.error(this.getRequestErrorMessage(error, '获取设备文件失败'))
       } finally {
-        this.deviceFileLoading = false
+        if (generation === this.deviceFilesRequest) this.deviceFileLoading = false
       }
     },
-    async refreshDeviceFiles() {
-      if (!this.deviceFileQuery.deviceId) {
-        this.$message.warning('请先选择设备')
-        return
-      }
-
-      this.refreshingDeviceFiles = true
+    async selectDeviceFiles(deviceId) {
+      this.deviceFileQuery.deviceId = deviceId
+      this.deviceFilePagination.page = 1
+      this.deviceFileSelectedRows = []
+      this.deviceFileList = []
+      this.deviceFilesLastUpdatedAt = ''
+      ++this.deviceFilesRequest
+      if (this.refreshingDeviceIds.includes(deviceId)) return
+      this.refreshingDeviceIds.push(deviceId)
+      this.deviceFileLoading = true
       try {
-        const res = await this.$axios.post('/pattern/device-files/refresh', null, {
-          params: {
-            deviceId: this.deviceFileQuery.deviceId
-          },
-          timeout: 20 * 60 * 1000
+        await this.$axios.post('/pattern/device-files/refresh', null, {
+          params: { deviceId }, timeout: 30000
         })
-        if (res.code === 0) {
-          this.$message.success(res.message || '设备花型列表已刷新')
-          await this.fetchDeviceFileList()
-        }
       } catch (error) {
-        console.error('实时读取设备花型失败', error)
-        this.$message.error(this.getRequestErrorMessage(error, '实时读取设备花型失败'))
+        if (this.deviceFileQuery.deviceId === deviceId) {
+          this.$message.error(this.getRequestErrorMessage(error, '读取设备花型失败，显示上次缓存'))
+        }
       } finally {
-        this.refreshingDeviceFiles = false
+        this.refreshingDeviceIds = this.refreshingDeviceIds.filter(id => id !== deviceId)
+        if (this.deviceFileQuery.deviceId === deviceId) await this.fetchDeviceFileList()
       }
     },
     async handleDeleteDeviceFile(row) {

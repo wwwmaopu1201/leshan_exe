@@ -244,6 +244,16 @@ export function getDevicePatternFiles(params) {
   })
 }
 
+// 用户点击设备名称时读取下位机列表
+export function refreshDevicePatternFiles(deviceId) {
+  return request({
+    url: '/pattern/device-files/refresh',
+    method: 'post',
+    params: { deviceId },
+    timeout: patternTransferHttpTimeout
+  })
+}
+
 // 删除设备文件
 export function deleteDevicePatternFile(id) {
   return request({

@@ -59,7 +59,7 @@
               @mousedown.native.stop
             />
             <i :class="['tree-node-icon', getNodeIcon(data)]"></i>
-            <span class="tree-node-label" :title="node.label">{{ node.label }}</span>
+            <span class="tree-node-label" :title="node.label" @click.stop="handleNodeLabelClick(data)">{{ node.label }}</span>
             <span v-if="data.type === 'device'" :class="['status-dot', data.status]" :title="$translateApiMessage({idle: '空闲', working: '缝纫', offline: '关机'}[data.status] || '未知状态')"></span>
           </div>
         </div>
@@ -595,6 +595,15 @@ export default {
     async refreshAndSyncSelection() {
       await this.fetchDeviceTree()
       return this.syncCurrentSelection()
+    },
+    handleNodeLabelClick(data) {
+      if (!this.$listeners['device-name-click']) return this.handleNodeClick(data)
+      if (data.type !== 'device') return this.handleNodeClick(data)
+      const payload = this.buildSelectionPayload(data)
+      this.$emit('input', payload)
+      this.$emit('change', payload)
+      this.$emit('device-name-click', payload)
+      this.hideContextMenu()
     },
     handleNodeClick(data) {
       if (this.checkableDevices && this.isCheckableNode(data)) {

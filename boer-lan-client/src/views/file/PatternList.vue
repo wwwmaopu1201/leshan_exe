@@ -8,6 +8,7 @@
           :checked-device-ids="selectedPatternDeviceIds"
           @change="handleDeviceTreeChange"
           @device-check-change="handleDeviceTreeCheckedDevicesChange"
+          @device-name-click="handleDeviceNameClick"
         />
       </aside>
       <section class="pattern-main">
@@ -200,7 +201,7 @@
           <div class="section-title">
             <div>
               <h3>设备花型文件</h3>
-              <p>设备端文件回传和上传队列都集中在该模块下方处理。</p>
+              <p>点击设备名称获取该设备的最新花型列表。最后成功更新时间：{{ deviceFilesLastUpdatedAt || '尚未获取' }}</p>
             </div>
           </div>
 
@@ -211,13 +212,14 @@
               filterable
               :disabled="!selectedPatternDeviceIds.length"
               style="width: 220px;"
-              @change="handleDeviceFileDeviceChange"
+
             >
               <el-option
                 v-for="item in selectedDeviceFileOptions"
                 :key="item.id"
                 :label="item.name"
                 :value="item.id"
+                @click.native="handleDeviceNameClick({ deviceId: item.id })"
               />
             </el-select>
             <el-input
@@ -874,6 +876,7 @@ import {
   downloadToDevice,
   batchDownload,
   getDevicePatternFiles,
+  refreshDevicePatternFiles,
   deleteDevicePatternFile,
   uploadDeviceFilesToServer,
   getUploadQueue,
@@ -981,6 +984,9 @@ export default {
       showDeviceFileDialog: false,
       deviceFileLoading: false,
       deviceFileList: [],
+      deviceFilesLastUpdatedAt: '',
+      deviceFilesRequest: 0,
+      refreshingDeviceIds: [],
       deviceFileSelectedRows: [],
       deviceFileQuery: {
         deviceId: '',
@@ -1614,7 +1620,34 @@ export default {
     handleDeviceFileSelectionChange(rows) {
       this.deviceFileSelectedRows = rows
     },
+    async handleDeviceNameClick(payload) {
+      const deviceId = Number(payload.deviceId)
+      if (!this.canDevicePatterns || !deviceId) return
+      if (!this.selectedPatternDeviceIds.includes(deviceId)) {
+        this.selectedPatternDeviceIds = [...this.selectedPatternDeviceIds, deviceId]
+      }
+      this.deviceFileQuery.deviceId = deviceId
+      this.deviceFilePagination.page = 1
+      this.deviceFileSelectedRows = []
+      this.deviceFileList = []
+      this.deviceFilesLastUpdatedAt = ''
+      ++this.deviceFilesRequest
+      if (this.refreshingDeviceIds.includes(deviceId)) return
+      this.refreshingDeviceIds.push(deviceId)
+      this.deviceFileLoading = true
+      try {
+        await refreshDevicePatternFiles(deviceId)
+      } catch (error) {
+        if (Number(this.deviceFileQuery.deviceId) === deviceId) {
+          this.$message.error(this.getRequestErrorMessage(error, '读取设备花型失败，显示上次缓存'))
+        }
+      } finally {
+        this.refreshingDeviceIds = this.refreshingDeviceIds.filter(id => id !== deviceId)
+        if (Number(this.deviceFileQuery.deviceId) === deviceId) await this.fetchDeviceFileList()
+      }
+    },
     handleDeviceFileDeviceChange() {
+      this.deviceFilesLastUpdatedAt = ''
       this.deviceFileSelectedRows = []
       this.$refs.deviceFileTableRef?.clearSelection()
       this.deviceFilePagination.page = 1
@@ -1664,11 +1697,14 @@ export default {
       return firstSelectedDeviceId ? [firstSelectedDeviceId] : []
     },
     async fetchDeviceFileList() {
+      const generation = ++this.deviceFilesRequest
       if (!this.canDevicePatterns) return
       const deviceIds = this.getDeviceFileQueryDeviceIds()
       if (!deviceIds.length) {
         this.deviceFileList = []
+        this.deviceFilesLastUpdatedAt = ''
         this.deviceFilePagination.total = 0
+        this.deviceFileLoading = false
         return
       }
 
@@ -1682,6 +1718,8 @@ export default {
           page: this.deviceFilePagination.page,
           pageSize: this.deviceFilePagination.pageSize
         })
+        if (generation !== this.deviceFilesRequest || Number(this.deviceFileQuery.deviceId) !== deviceIds[0]) return
+        this.deviceFilesLastUpdatedAt = res.data?.lastUpdatedAt ? new Date(res.data.lastUpdatedAt).toLocaleString() : ''
         const rows = []
         if (res.code === 0) {
           const deviceId = deviceIds[0]
@@ -1701,10 +1739,11 @@ export default {
           this.syncTableHeights()
         })
       } catch (error) {
+        if (generation !== this.deviceFilesRequest) return
         console.error('Failed to fetch device files:', error)
         this.$message.error(this.getRequestErrorMessage(error, '获取设备文件失败'))
       } finally {
-        this.deviceFileLoading = false
+        if (generation === this.deviceFilesRequest) this.deviceFileLoading = false
       }
     },
     async handleDeleteDeviceFile(row) {

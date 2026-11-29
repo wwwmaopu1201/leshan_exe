@@ -225,10 +225,6 @@ func main() {
 	uploadWorker.Start()
 	defer uploadWorker.Stop()
 
-	devicePatternSyncWorker := service.NewDevicePatternSyncWorker(db, patternTransfer)
-	devicePatternSyncWorker.Start()
-	defer devicePatternSyncWorker.Stop()
-
 	externalDBSyncWorker := service.NewExternalDBSyncService(db)
 	externalDBSyncWorker.Start()
 	defer externalDBSyncWorker.Stop()

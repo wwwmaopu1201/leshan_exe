@@ -89,7 +89,7 @@ func (h *PatternHandler) GetDevicePatternFiles(c *gin.Context) {
 	}
 
 	if h.transfer != nil && !h.transfer.IsDeviceConnected(*device) {
-		c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"list": []gin.H{}, "total": 0, "offline": true}, "message": "设备未连接"})
+		c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"list": []gin.H{}, "total": 0, "offline": true, "lastUpdatedAt": device.PatternListUpdatedAt}, "message": "设备未连接"})
 		return
 	}
 
@@ -140,8 +140,9 @@ func (h *PatternHandler) GetDevicePatternFiles(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
-			"list":  list,
-			"total": total,
+			"list":          list,
+			"total":         total,
+			"lastUpdatedAt": device.PatternListUpdatedAt,
 		},
 		"message": "success",
 	})
@@ -298,7 +299,7 @@ func (h *PatternHandler) RefreshDevicePatternFiles(c *gin.Context) {
 		return
 	}
 
-	if _, err := h.transfer.RefreshDevicePatternFiles(*device); err != nil {
+	if _, err := h.transfer.RefreshDevicePatternFilesIfIdle(*device); err != nil {
 		statusCode := http.StatusInternalServerError
 		message := "实时读取设备文件失败: " + err.Error()
 		if strings.Contains(strings.ToLower(err.Error()), "busy") {
