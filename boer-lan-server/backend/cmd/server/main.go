@@ -90,6 +90,10 @@ func setupLogging(settings LogSettings) *os.File {
 	}
 
 	log.SetOutput(io.MultiWriter(writers...))
+	// 运行时崩溃信息写入 stderr，打包后无控制台，需重定向到日志文件才能留下堆栈。
+	if err := redirectStderr(f); err != nil {
+		log.Printf("Failed to redirect stderr to log file: %v", err)
+	}
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 	log.Printf("Log file: %s", logFile)
 	return f
@@ -183,6 +187,12 @@ func main() {
 		log.Printf("Trial valid until %s", trialStatus.ExpiresAt.Format(time.RFC3339))
 	}
 
+	// 先占用设备端口再初始化数据库：旧进程未退出时直接失败，避免两个进程同时写库。
+	tcpListener, err := net.Listen("tcp", fmt.Sprintf(":%d", service.TCPPort))
+	if err != nil {
+		log.Fatalf("Failed to listen on device port %d (another server process may still be running): %v", service.TCPPort, err)
+	}
+
 	// Load config
 	loadConfig()
 
@@ -209,7 +219,7 @@ func main() {
 
 	// Start TCP server for device communication
 	tcpServer := service.NewTCPServer(db)
-	tcpServer.Start()
+	tcpServer.StartWithListener(tcpListener)
 	defer tcpServer.Stop()
 
 	patternTransfer := service.NewPatternTransferService(db, tcpServer.ConnectionManager())

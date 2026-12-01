@@ -7,16 +7,18 @@ use std::fs;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Child;
-#[cfg(not(debug_assertions))]
-use std::process::Command;
+use std::net::TcpListener;
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
 struct AppState {
     backend_process: Mutex<Option<Child>>,
     port_file: PathBuf,
+    // Windows Job Object 句柄：外壳进程无论以何种方式退出，系统都会结束其中的后端进程。
+    #[allow(dead_code)]
+    backend_job: Mutex<Option<usize>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -45,6 +47,9 @@ struct TrialStatus {
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const DEFAULT_HTTP_PORT: u16 = 8088;
+const DEVICE_TCP_PORT: u16 = 38400;
+const PORT_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const TRIAL_DURATION_DAYS: u64 = 99_999_999_999_999;
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 const TRIAL_DURATION_SECONDS: u64 = TRIAL_DURATION_DAYS * SECONDS_PER_DAY;
@@ -391,6 +396,166 @@ fn inspect_trial_status(app: &tauri::AppHandle) -> TrialStatus {
     }
 }
 
+fn hidden_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+fn backend_ports(port_file: &PathBuf) -> Vec<u16> {
+    let mut ports = vec![DEFAULT_HTTP_PORT, DEVICE_TCP_PORT];
+    if let Ok(port) = fs::read_to_string(port_file)
+        .map_err(|err| err.to_string())
+        .and_then(|raw| parse_backend_port(&raw))
+    {
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    ports
+}
+
+fn port_is_free(port: u16) -> bool {
+    TcpListener::bind(("0.0.0.0", port)).is_ok()
+}
+
+#[cfg(target_os = "windows")]
+fn listening_pids(port: u16) -> Vec<u32> {
+    let output = match hidden_command("netstat").args(["-ano", "-p", "tcp"]).output() {
+        Ok(output) => output,
+        Err(_) => return Vec::new(),
+    };
+    let suffix = format!(":{port}");
+    let mut pids = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // 协议 本地地址 外部地址 状态 PID；状态列会随系统语言本地化，因此只按列数和外部端口 0 判断监听。
+        if fields.len() != 5 || !fields[1].ends_with(&suffix) {
+            continue;
+        }
+        if !(fields[2].ends_with(":0") || fields[2].ends_with(":*")) {
+            continue;
+        }
+        if let Ok(pid) = fields[4].parse::<u32>() {
+            if pid != 0 && pid != std::process::id() && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+#[cfg(not(target_os = "windows"))]
+fn listening_pids(port: u16) -> Vec<u32> {
+    let output = match hidden_command("lsof")
+        .args(["-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+        .output()
+    {
+        Ok(output) => output,
+        Err(_) => return Vec::new(),
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter(|pid| *pid != std::process::id())
+        .collect()
+}
+
+fn force_kill_pid(pid: u32) {
+    #[cfg(target_os = "windows")]
+    let _ = hidden_command("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .status();
+    #[cfg(not(target_os = "windows"))]
+    let _ = hidden_command("kill").args(["-9", &pid.to_string()]).status();
+}
+
+fn kill_stale_backend_processes() {
+    #[cfg(target_os = "windows")]
+    let _ = hidden_command("taskkill")
+        .args(["/F", "/T", "/IM", backend_binary_name()])
+        .status();
+    #[cfg(not(target_os = "windows"))]
+    let _ = hidden_command("pkill")
+        .args(["-9", "-x", backend_binary_name()])
+        .status();
+}
+
+// 强制释放后端占用的端口：结束残留后端及仍在监听这些端口的进程，并等待端口真正可用。
+fn force_release_backend_ports(port_file: &PathBuf) {
+    let ports = backend_ports(port_file);
+    kill_stale_backend_processes();
+    let deadline = Instant::now() + PORT_RELEASE_TIMEOUT;
+    loop {
+        let busy: Vec<u16> = ports.iter().copied().filter(|port| !port_is_free(*port)).collect();
+        if busy.is_empty() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            eprintln!("Backend ports still busy after release attempt: {busy:?}");
+            return;
+        }
+        for port in &busy {
+            for pid in listening_pids(*port) {
+                println!("Force killing process {pid} occupying port {port}");
+                force_kill_pid(pid);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn stop_backend(app_state: &AppState) {
+    if let Some(mut child) = app_state.backend_process.lock().unwrap().take() {
+        force_kill_pid(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        println!("Backend stopped");
+    }
+    // 开发模式的后端由 npm run dev:stack 管理，不在这里结束。
+    if cfg!(not(debug_assertions)) {
+        force_release_backend_ports(&app_state.port_file);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn attach_kill_on_close_job(child: &Child) -> Option<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::Foundation::CloseHandle;
+
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if configured == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(job as usize)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_kill_on_close_job(_child: &Child) -> Option<usize> {
+    None
+}
+
 #[tauri::command]
 fn get_backend_port(state: tauri::State<AppState>) -> Result<u16, String> {
     let raw = fs::read_to_string(&state.port_file)
@@ -406,6 +571,15 @@ fn get_trial_status(app: tauri::AppHandle) -> TrialStatus {
 
 fn main() {
     tauri::Builder::default()
+        // 单实例互斥：重复打开时不再启动新实例，只把已运行的窗口调到前台。
+        // 必须最先注册，保证第二个实例在 setup 之前就退出。
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.webview_windows().values().next() {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![get_backend_port, get_trial_status])
         .setup(|app| {
@@ -415,6 +589,7 @@ fn main() {
             let app_state = AppState {
                 backend_process: Mutex::new(None),
                 port_file: port_file.clone(),
+                backend_job: Mutex::new(None),
             };
 
             #[cfg(not(debug_assertions))]
@@ -427,6 +602,8 @@ fn main() {
                     let backend_path = resource_dir.join(backend_binary_name());
 
                     std::fs::create_dir_all(&data_dir).expect("failed to create data directory");
+                    // 上次异常退出可能残留后端进程并占用端口，启动前先强制释放。
+                    force_release_backend_ports(&port_file);
 
                     let mut cmd = Command::new(&backend_path);
                     cmd.current_dir(&resource_dir)
@@ -440,6 +617,8 @@ fn main() {
                     match cmd.spawn() {
                         Ok(child) => {
                             println!("Backend started with PID: {}", child.id());
+                            *app_state.backend_job.lock().unwrap() =
+                                attach_kill_on_close_job(&child);
                             *app_state.backend_process.lock().unwrap() = Some(child);
                         }
                         Err(e) => {
@@ -468,12 +647,16 @@ fn main() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 let app_state: tauri::State<AppState> = window.state();
-                if let Some(mut child) = app_state.backend_process.lock().unwrap().take() {
-                    let _ = child.kill();
-                    println!("Backend stopped");
-                };
+                stop_backend(&app_state);
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(app_state) = app.try_state::<AppState>() {
+                    stop_backend(&app_state);
+                }
+            }
+        });
 }

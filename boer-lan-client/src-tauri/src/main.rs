@@ -378,6 +378,15 @@ async fn save_export_file(
 
 fn main() {
     tauri::Builder::default()
+        // 单实例互斥：重复打开时不再启动新实例，只把已运行的窗口调到前台。
+        // 必须最先注册，保证第二个实例在 setup 之前就退出。
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.webview_windows().values().next() {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![get_trial_status, save_export_file, open_external_url])

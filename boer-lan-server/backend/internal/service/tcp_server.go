@@ -119,6 +119,12 @@ func NewTCPServer(db *gorm.DB) *TCPServer {
 
 // Start 启动TCP服务器
 func (s *TCPServer) Start() {
+	s.StartWithListener(nil)
+}
+
+// StartWithListener 使用启动早期已占用的监听端口；listener 为 nil 时自行监听。
+func (s *TCPServer) StartWithListener(listener net.Listener) {
+	s.listener = listener
 	if err := s.ResetStaleDeviceStatuses(); err != nil {
 		log.Printf("reset stale device statuses failed: %v", err)
 	}
@@ -138,11 +144,13 @@ func (s *TCPServer) Stop() {
 }
 
 func (s *TCPServer) serve() {
-	var err error
-	s.listener, err = net.Listen("tcp", fmt.Sprintf(":%d", TCPPort))
-	if err != nil {
-		emitTCPLog(s.db, "error", true, "[TCP] Failed to listen on port %d: %v", TCPPort, err)
-		return
+	if s.listener == nil {
+		listener, err := net.Listen("tcp", fmt.Sprintf(":%d", TCPPort))
+		if err != nil {
+			emitTCPLog(s.db, "error", true, "[TCP] Failed to listen on port %d: %v", TCPPort, err)
+			return
+		}
+		s.listener = listener
 	}
 	emitTCPLog(s.db, "info", true, "[TCP] Server listening on port %d", TCPPort)
 
