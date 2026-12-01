@@ -16,7 +16,12 @@ import (
 
 const (
 	registerProbeInterval = 5 * time.Second
-	pendingDevicePrefix   = "PENDING-"
+	// Unbound sessions keep probing; after the fast window the probe slows so a
+	// device that never reports its flag cannot flood the link or the log.
+	registerProbeFastWindow   = time.Minute
+	registerProbeSlowInterval = 30 * time.Second
+	registerProbeLogLimit     = 3
+	pendingDevicePrefix       = "PENDING-"
 )
 
 // errMainboardSNMissing: devices behind NAT share one IP, so a record without
@@ -38,15 +43,23 @@ func (dc *DeviceConnection) startHandshakeLoop() {
 	go func() {
 		ticker := time.NewTicker(registerProbeInterval)
 		defer ticker.Stop()
+		startedAt := time.Now()
+		var lastProbeAt time.Time
 
 		for {
 			select {
 			case <-stopCh:
 				return
-			case <-ticker.C:
-				if dc.isRegistered() {
+			case now := <-ticker.C:
+				// Heartbeats alone mark the protocol as established, but the
+				// device is only identified once its flag binds a record.
+				if dc.isBound() {
 					continue
 				}
+				if now.Sub(startedAt) >= registerProbeFastWindow && now.Sub(lastProbeAt) < registerProbeSlowInterval {
+					continue
+				}
+				lastProbeAt = now
 				dc.sendRegisterProbe("retry")
 			}
 		}
@@ -68,6 +81,12 @@ func (dc *DeviceConnection) isRegistered() bool {
 	dc.stateMu.RLock()
 	defer dc.stateMu.RUnlock()
 	return dc.registered
+}
+
+func (dc *DeviceConnection) isBound() bool {
+	dc.stateMu.RLock()
+	defer dc.stateMu.RUnlock()
+	return dc.bound
 }
 
 func (dc *DeviceConnection) markRegistered(reason string) {
@@ -93,7 +112,15 @@ func (dc *DeviceConnection) sendRegisterProbe(trigger string) {
 	if err := dc.writePacket(pkt); err != nil {
 		return
 	}
-	emitTCPLog(dc.db, "info", true, "[TCP] Active register probe sent: trigger=%s remote=%s", trigger, dc.conn.RemoteAddr())
+	dc.stateMu.Lock()
+	dc.registerProbes++
+	probes := dc.registerProbes
+	dc.stateMu.Unlock()
+	if probes <= registerProbeLogLimit {
+		emitTCPLog(dc.db, "info", true, "[TCP] Active register probe sent: trigger=%s remote=%s count=%d", trigger, dc.conn.RemoteAddr(), probes)
+	} else if probes == registerProbeLogLimit+1 {
+		emitTCPLog(dc.db, "warn", true, "[TCP] Device still unbound, register probes continue silently: remote=%s", dc.conn.RemoteAddr())
+	}
 }
 
 func (dc *DeviceConnection) ensurePlaceholderDevice(reason string) {
@@ -275,6 +302,10 @@ func (dc *DeviceConnection) bindDeviceRecord(device model.Device, reason string)
 	if dc.deviceCode != "" && dc.connMgr != nil {
 		dc.connMgr.Register(dc.deviceCode, dc)
 	}
+
+	dc.stateMu.Lock()
+	dc.bound = dc.deviceID > 0
+	dc.stateMu.Unlock()
 
 	ensureDeviceRuntimeSession(dc.db, dc.deviceID, time.Now())
 	emitTCPLog(dc.db, "info", true, "[TCP] Device session bound: code=%s id=%d reason=%s", dc.deviceCode, dc.deviceID, reason)

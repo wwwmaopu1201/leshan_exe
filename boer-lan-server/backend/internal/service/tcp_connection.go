@@ -46,6 +46,8 @@ type DeviceConnection struct {
 	runtimeWrittenAt time.Time
 	stateMu          sync.RWMutex
 	registered       bool
+	bound            bool
+	registerProbes   int
 	registerAt       time.Time
 	offlineProbeAt   time.Time
 	loopStopCh       chan struct{}

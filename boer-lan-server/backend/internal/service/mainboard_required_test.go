@@ -121,3 +121,25 @@ func TestFindDeviceConnectionDoesNotFallBackToSharedIP(t *testing.T) {
 		t.Fatalf("expected online device to match its own connection")
 	}
 }
+
+// Customer 1201: after a server restart mid-sewing the device sent a heartbeat
+// first, which stopped register probes and left the session unbound for 20+ min.
+func TestHeartbeatBeforeFlagKeepsRegisterProbing(t *testing.T) {
+	db := openTCPConnectionTestDB(t, "heartbeat_before_flag")
+	dc := newMainboardTestConnection(t, db)
+
+	dc.markRegistered("heartbeat")
+	if !dc.isRegistered() || dc.isBound() {
+		t.Fatalf("heartbeat must not count as bound: registered=%v bound=%v", dc.isRegistered(), dc.isBound())
+	}
+
+	dc.handleMainboardSN(&Packet{Data: []byte{0x01, 0x00}})
+	if dc.isBound() {
+		t.Fatalf("invalid flag 01 00 must not bind the session")
+	}
+
+	dc.handleMainboardSN(&Packet{Data: []byte("049HZKBCHN221200009")})
+	if !dc.isBound() || dc.deviceID == 0 {
+		t.Fatalf("expected session bound after valid flag, bound=%v id=%d", dc.isBound(), dc.deviceID)
+	}
+}
