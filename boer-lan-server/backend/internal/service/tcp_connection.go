@@ -31,6 +31,12 @@ var ErrPatternTransferBusy = errors.New("device pattern transfer busy")
 
 // DeviceConnection 管理单个设备的TCP连接
 type DeviceConnection struct {
+	writeMu     sync.Mutex
+	writeFailed bool
+	// Only the receive loop owns pending telemetry.
+	batchTelemetry   bool
+	pendingTelemetry map[string]interface{}
+	flushAt          time.Time
 	conn             net.Conn
 	db               *gorm.DB
 	deviceCode       string
@@ -69,6 +75,7 @@ func NewDeviceConnection(conn net.Conn, db *gorm.DB, connMgr *ConnectionManager)
 // Handle 主处理循环
 func (dc *DeviceConnection) Handle() {
 	defer dc.cleanup()
+	dc.batchTelemetry = true
 
 	remoteAddr := dc.conn.RemoteAddr().String()
 	emitTCPLog(dc.db, "info", true, "[TCP] New connection from %s", remoteAddr)
@@ -78,11 +85,23 @@ func (dc *DeviceConnection) Handle() {
 	readBuffer := make([]byte, 4096)
 
 	for {
-		_ = dc.conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+		if len(dc.pendingTelemetry) > 0 && !time.Now().Before(dc.flushAt) {
+			dc.flushTelemetry()
+		}
+		deadline := time.Now().Add(15 * time.Second)
+		flushing := len(dc.pendingTelemetry) > 0
+		if flushing {
+			deadline = dc.flushAt
+		}
+		_ = dc.conn.SetReadDeadline(deadline)
 		n, err := dc.conn.Read(readBuffer)
 		if err != nil {
 			var netErr net.Error
 			if errors.As(err, &netErr) && netErr.Timeout() {
+				if flushing {
+					dc.flushTelemetry()
+					continue
+				}
 				if !dc.warnedNoPacket {
 					pendingLen := parser.PendingLen()
 					if pendingLen == 0 {
@@ -137,7 +156,7 @@ func (dc *DeviceConnection) Handle() {
 			}
 
 			dc.warnedNoPacket = false
-			dc.lastHeartbeat = time.Now()
+			dc.touch(time.Now())
 			dc.clearOfflineProbe()
 
 			emitTCPLog(
@@ -361,7 +380,7 @@ func (dc *DeviceConnection) handleDeviceInfo(pkt *Packet) {
 		modelCode, code, deviceName, deviceType, modelName, ip, mainboardSN)
 	dc.deviceModel = modelCode
 	dc.deviceName = deviceName
-	dc.lastHeartbeat = now
+	dc.touch(now)
 
 	if mainboardSN == "" {
 		// Cached on the session; the record is created once the flag arrives.
@@ -387,7 +406,9 @@ func (dc *DeviceConnection) handleMainboardSN(pkt *Packet) {
 	if sn == "" {
 		return
 	}
+	dc.stateMu.Lock()
 	dc.deviceFlag = sn
+	dc.stateMu.Unlock()
 	if dc.deviceID == 0 {
 		name := strings.TrimSpace(dc.deviceName)
 		if isPlaceholderDeviceName(name, dc.deviceCode, sn) || strings.Contains(name, pendingDevicePrefix) {
@@ -446,7 +467,7 @@ func (dc *DeviceConnection) handleTimeSync(pkt *Packet) {
 // handleHeartbeat 处理心跳：回复固定空包，更新时间
 func (dc *DeviceConnection) handleHeartbeat(pkt *Packet) {
 	dc.markRegistered("heartbeat")
-	dc.lastHeartbeat = time.Now()
+	dc.touch(time.Now())
 
 	if dc.deviceID == 0 {
 		dc.ensurePlaceholderDevice("heartbeat")
@@ -995,8 +1016,21 @@ func (dc *DeviceConnection) writePacket(pkt *Packet) error {
 }
 
 func (dc *DeviceConnection) writeRawPacket(data []byte) error {
-	if _, err := dc.conn.Write(data); err != nil {
-		emitTCPLog(dc.db, "error", true, "[TCP] Send error to device %s: %v", dc.deviceCode, err)
+	dc.writeMu.Lock()
+	defer dc.writeMu.Unlock()
+	if dc.writeFailed {
+		return net.ErrClosed
+	}
+	_ = dc.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	n, err := dc.conn.Write(data)
+	_ = dc.conn.SetWriteDeadline(time.Time{})
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		dc.writeFailed = true
+		_ = dc.conn.Close()
+		emitTCPLog(dc.db, "error", true, "[TCP] Send error to device %s: %v", dc.code(), err)
 		return err
 	}
 	return nil
@@ -1013,7 +1047,7 @@ func (dc *DeviceConnection) queryRealtimeStatus() error {
 	if err := dc.writePacket(buildRealtimeStatusQueryCommand()); err != nil {
 		return err
 	}
-	emitTCPLog(dc.db, "info", false, "[TCP] Realtime status query sent: device=%s", dc.deviceCode)
+	emitTCPLog(dc.db, "info", false, "[TCP] Realtime status query sent: device=%s", dc.code())
 	return nil
 }
 
@@ -1076,6 +1110,7 @@ func (dc *DeviceConnection) sendIdleProbe() error {
 func (dc *DeviceConnection) cleanup() {
 	dc.stopHandshakeLoop()
 	dc.conn.Close()
+	dc.flushTelemetry()
 	if dc.deviceCode != "" {
 		if dc.connMgr != nil && !dc.connMgr.Unregister(dc.deviceCode, dc) {
 			return

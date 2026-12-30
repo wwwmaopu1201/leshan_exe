@@ -18,7 +18,7 @@ function resolveErrorMessage(error) {
 
   if (error?.message && !String(error.message).startsWith('Request failed with status code')) {
     if (error.message.includes('timeout')) {
-      return translateApiMessage('请求超时')
+      return [translateApiMessage('请求超时'), error.config?.url?.split('?')[0]].filter(Boolean).join(' ')
     }
     if (error.message.includes('Network Error')) {
       return translateApiMessage('网络连接失败')

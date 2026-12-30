@@ -523,11 +523,17 @@ func isPlaceholderDisplayName(value, code string) bool {
 }
 
 func (h *DeviceHandler) GetDeviceList(c *gin.Context) {
+	scoped := *h
+	scoped.db = requestDB(c, h.db)
+	h = &scoped
 	var devices []model.Device
 	query := h.db.Preload("Group")
 	scope := h.getCurrentUserScope(c)
 	if !scope.All {
 		if len(scope.GroupIDs) == 0 {
+			if queryFailed(c, nil) {
+				return
+			}
 			c.JSON(http.StatusOK, gin.H{
 				"code": 0,
 				"data": gin.H{
@@ -604,12 +610,16 @@ func (h *DeviceHandler) GetDeviceList(c *gin.Context) {
 	offset := (page - 1) * pageSize
 
 	var total int64
-	query.Model(&model.Device{}).Count(&total)
-	query.Order("group_id IS NULL DESC").
+	if queryFailed(c, query.Model(&model.Device{}).Count(&total).Error) {
+		return
+	}
+	if queryFailed(c, query.Order("group_id IS NULL DESC").
 		Order("created_at DESC").
 		Offset(offset).
 		Limit(pageSize).
-		Find(&devices)
+		Find(&devices).Error) {
+		return
+	}
 
 	groupNameByID := make(map[uint]string)
 	var groupIDs []uint
@@ -678,6 +688,9 @@ func (h *DeviceHandler) GetDeviceList(c *gin.Context) {
 		list = append(list, item)
 	}
 
+	if queryFailed(c, nil) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
@@ -1988,6 +2001,9 @@ func (h *DeviceHandler) MoveToGroup(c *gin.Context) {
 }
 
 func (h *DeviceHandler) GetDeviceGroups(c *gin.Context) {
+	scoped := *h
+	scoped.db = requestDB(c, h.db)
+	h = &scoped
 	if _, err := ensureGroupsUnderTotalIfExists(h.db); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
@@ -1998,7 +2014,9 @@ func (h *DeviceHandler) GetDeviceGroups(c *gin.Context) {
 
 	scope := h.getCurrentUserScope(c)
 	var groups []model.Group
-	h.db.Order("parent_id IS NOT NULL, parent_id, sort_order, id").Find(&groups)
+	if queryFailed(c, h.db.Order("parent_id IS NOT NULL, parent_id, sort_order, id").Find(&groups).Error) {
+		return
+	}
 	if !scope.All {
 		visibleSet := buildVisibleGroupSet(groups, scope.GroupIDs)
 		filtered := make([]model.Group, 0, len(groups))
@@ -2020,6 +2038,9 @@ func (h *DeviceHandler) GetDeviceGroups(c *gin.Context) {
 		})
 	}
 
+	if queryFailed(c, nil) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code":    0,
 		"data":    list,

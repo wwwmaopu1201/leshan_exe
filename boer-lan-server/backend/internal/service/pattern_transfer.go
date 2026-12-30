@@ -732,18 +732,22 @@ func (s *PatternTransferService) ExecuteDownloadTask(taskID uint) error {
 	frames := buildDownloadPatternFrames(data, addr1, addr2)
 	totalFrames := len(frames)
 
+	var lastProgress time.Time
 	for index, frame := range frames {
-		progress := 5
-		if totalFrames > 0 {
-			progress = 5 + int(float64(index)*80/float64(totalFrames))
-		}
-		if err := s.updateDownloadTask(task.ID, map[string]interface{}{
-			"progress": progress,
-			"message":  fmt.Sprintf("正在下发 %d/%d", index+1, totalFrames),
-		}); err != nil {
-			return err
-		}
+		if time.Since(lastProgress) >= time.Second {
+			lastProgress = time.Now()
+			progress := 5
+			if totalFrames > 0 {
+				progress = 5 + int(float64(index)*80/float64(totalFrames))
+			}
+			if err := s.updateDownloadTask(task.ID, map[string]interface{}{
+				"progress": progress,
+				"message":  fmt.Sprintf("正在下发 %d/%d", index+1, totalFrames),
+			}); err != nil {
+				return err
+			}
 
+		}
 		if err := dc.writePacket(frame); err != nil {
 			return err
 		}

@@ -28,8 +28,11 @@
         />
       </aside>
 
-      <section class="dashboard-main">
-        <div class="dashboard-stat-row">
+      <section class="dashboard-main" :class="{ 'has-notice': dashboardWarning || !lastGood }">
+        <div v-if="dashboardWarning || !lastGood" class="dashboard-notice" role="status">
+          {{ dashboardWarning || '正在加载看板…' }}
+        </div>
+        <div v-show="lastGood" class="dashboard-stat-row">
           <section
             v-for="card in statCards"
             :key="card.key"
@@ -53,7 +56,7 @@
           </section>
         </div>
 
-        <div class="dashboard-chart-row">
+        <div v-show="lastGood" class="dashboard-chart-row">
           <el-card shadow="never" class="board-card board-card--runtime">
             <div slot="header" class="board-card__header">
               <span class="board-card__title">运行/加工时长统计</span>
@@ -99,7 +102,7 @@
           </el-card>
         </div>
 
-        <el-card shadow="never" class="board-card board-card--production">
+        <el-card v-show="lastGood" shadow="never" class="board-card board-card--production">
           <div slot="header" class="board-card__header">
             <span class="board-card__title">加工产量统计</span>
           </div>
@@ -166,6 +169,11 @@ export default {
       refreshTimer: null,
       lastDashboardParams: {},
       refreshing: false,
+      dashboardRequest: null,
+      dashboardWarning: '',
+      lastGood: '',
+      failures: 0,
+      retryAt: 0,
       charts: {}
     }
   },
@@ -222,18 +230,19 @@ export default {
   mounted() {
     window.addEventListener('resize', this.handleResize)
     this.fetchDeviceTree()
-    this.refreshTimer = setInterval(() => this.refreshCurrentScope(), 5000)
+    this.refreshTimer = setInterval(() => { if (Date.now() >= this.retryAt) this.refreshCurrentScope() }, 5000)
     window.addEventListener('online', this.refreshCurrentScope)
   },
   beforeDestroy() {
     clearInterval(this.refreshTimer)
+    this.dashboardRequest?.abort()
     window.removeEventListener('online', this.refreshCurrentScope)
     window.removeEventListener('resize', this.handleResize)
     Object.values(this.charts).forEach(chart => chart && chart.dispose())
   },
   methods: {
     async refreshCurrentScope() {
-      if (this.refreshing) return
+      if (this.refreshing || this.dashboardRequest) return
       this.refreshing = true
       try {
         await this.loadDashboardData(this.lastDashboardParams)
@@ -243,6 +252,8 @@ export default {
           const node = this.findNodeByKey(`device-${this.treeScope.deviceId}`)
           if (node) this.selectedScope.status = node.status
         }
+      } catch (error) {
+        console.error('刷新设备树失败', error)
       } finally { this.refreshing = false }
     },
     toNumber(value) {
@@ -328,58 +339,60 @@ export default {
       this.loadDashboardData({})
     },
     async loadDashboardData(params = {}) {
+      if (this._isDestroyed) return
+      const changed = JSON.stringify(params) !== JSON.stringify(this.lastDashboardParams)
+      if (!changed && this.dashboardRequest) return
+      this.dashboardRequest?.abort()
+      const request = new AbortController()
+      this.dashboardRequest = request
+      if (changed) {
+        this.lastGood = ''
+        this.dashboardWarning = ''
+        this.failures = 0
+      }
       this.lastDashboardParams = { ...params }
       try {
-        const res = await getDashboardData(params)
-        if (res.code === 0) {
-          this.dashboardData = {
-            totalPieces: this.toNumber(res.data.totalPieces),
-            todayPieces: this.toNumber(res.data.todayPieces),
-            threadLength: this.toNumber(res.data.threadLength),
-            totalThreadLength: this.toNumber(res.data.totalThreadLength || res.data.threadLength),
-            usedThreadLength: this.toNumber(res.data.usedThreadLength || res.data.threadLength),
-            avgUsedThreadLength: this.toNumber(res.data.avgUsedThreadLength || res.data.usedThreadLength || res.data.threadLength),
-            spindleSpeed: this.toNumber(res.data.spindleSpeed),
-            runningTime: this.toNumber(res.data.runningTime),
-            processingTime: this.toNumber(res.data.processingTime),
-            utilizationRate: this.toNumber(res.data.utilizationRate),
-            todayAlarmCount: this.toNumber(res.data.todayAlarmCount),
-            totalAlarmCount: this.toNumber(res.data.totalAlarmCount),
-            onlineDeviceCount: this.toNumber(res.data.onlineDeviceCount),
-            scopeDeviceCount: this.toNumber(res.data.scopeDeviceCount),
-            hourlyProduction: res.data.hourlyProduction || [],
-            pieces7d: (res.data.hourlyProduction || []).slice(-7),
-            runningProcessingTrend: res.data.runningProcessingTrend || [],
-            utilizationTrend: res.data.utilizationTrend || []
-          }
-        }
-      } catch (error) {
-        console.error('Failed to load dashboard data:', error)
+        const res = await getDashboardData(params, request.signal)
+        if (request.signal.aborted) return
+        if (res.code !== 0 || !res.data) throw new Error('看板数据不可用')
+        this.failures = 0
+        this.retryAt = 0
+        this.lastGood = new Date().toLocaleTimeString()
+        this.dashboardWarning = ''
         this.dashboardData = {
-          totalPieces: 0,
-          todayPieces: 0,
-          threadLength: 0,
-          totalThreadLength: 0,
-          usedThreadLength: 0,
-          avgUsedThreadLength: 0,
-          spindleSpeed: 0,
-          runningTime: 0,
-          processingTime: 0,
-          utilizationRate: 0,
-          todayAlarmCount: 0,
-          totalAlarmCount: 0,
-          onlineDeviceCount: 0,
-          scopeDeviceCount: 0,
-          hourlyProduction: [],
-          pieces7d: [],
-          runningProcessingTrend: [],
-          utilizationTrend: []
+          totalPieces: this.toNumber(res.data.totalPieces),
+          todayPieces: this.toNumber(res.data.todayPieces),
+          threadLength: this.toNumber(res.data.threadLength),
+          totalThreadLength: this.toNumber(res.data.totalThreadLength || res.data.threadLength),
+          usedThreadLength: this.toNumber(res.data.usedThreadLength || res.data.threadLength),
+          avgUsedThreadLength: this.toNumber(res.data.avgUsedThreadLength || res.data.usedThreadLength || res.data.threadLength),
+          spindleSpeed: this.toNumber(res.data.spindleSpeed),
+          runningTime: this.toNumber(res.data.runningTime),
+          processingTime: this.toNumber(res.data.processingTime),
+          utilizationRate: this.toNumber(res.data.utilizationRate),
+          todayAlarmCount: this.toNumber(res.data.todayAlarmCount),
+          totalAlarmCount: this.toNumber(res.data.totalAlarmCount),
+          onlineDeviceCount: this.toNumber(res.data.onlineDeviceCount),
+          scopeDeviceCount: this.toNumber(res.data.scopeDeviceCount),
+          hourlyProduction: res.data.hourlyProduction || [],
+          pieces7d: (res.data.hourlyProduction || []).slice(-7),
+          runningProcessingTrend: res.data.runningProcessingTrend || [],
+          utilizationTrend: res.data.utilizationTrend || []
         }
+        this.$nextTick(() => {
+          if (!this._isDestroyed && this.lastGood) this.initCharts()
+        })
+      } catch (error) {
+        if (request.signal.aborted) return
+        this.failures = Math.min(3, this.failures + 1)
+        this.retryAt = Date.now() + 5000 * 2 ** (this.failures - 1)
+        this.dashboardWarning = this.lastGood
+          ? '看板刷新失败，当前显示 ' + this.lastGood + ' 的数据，正在重试'
+          : '看板数据暂时不可用，正在重试'
+        console.error('Failed to load dashboard data:', error)
+      } finally {
+        if (this.dashboardRequest === request) this.dashboardRequest = null
       }
-
-      this.$nextTick(() => {
-        this.initCharts()
-      })
     },
     handleTreeScopeChange(payload) {
       if (!payload?.nodeType) {
@@ -667,6 +680,18 @@ export default {
 
 .dashboard-side ::v-deep .tree-node-label {
   font-size: 12px;
+}
+
+.dashboard-notice {
+  padding: 8px 12px;
+  background: #fff6df;
+  color: #854700;
+  border-radius: 6px;
+  align-self: start;
+}
+
+.dashboard-main.has-notice {
+  grid-template-rows: auto auto minmax(0, 1fr) minmax(0, 1fr);
 }
 
 .dashboard-main {

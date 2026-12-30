@@ -44,6 +44,10 @@
         <el-form-item label="状态">
           <el-select v-model="searchForm.status" clearable>
             <el-option label="全部" value="" />
+            <el-option label="等待中" value="waiting" />
+            <el-option label="下发中" value="downloading" />
+            <el-option label="已暂停" value="paused" />
+            <el-option label="已取消" value="canceled" />
             <el-option label="成功" value="completed" />
             <el-option label="失败" value="failed" />
           </el-select>
@@ -108,7 +112,7 @@
         <el-table-column prop="orderNo" label="订单号" width="120"  show-overflow-tooltip />
         <el-table-column prop="status" label="结果" width="100" align="center">
           <template slot-scope="scope">
-            <el-tag :type="scope.row.status === 'completed' ? 'success' : 'danger'" size="small">
+            <el-tag :type="scope.row.status === 'completed' ? 'success' : scope.row.status === 'failed' ? 'danger' : 'info'" size="small">
               {{ getStatusText(scope.row.status) }}
             </el-tag>
           </template>
@@ -120,6 +124,9 @@
             </span>
           </template>
         </el-table-column>
+        <el-table-column prop="operatorName" label="操作人" width="105" />
+        <el-table-column prop="deviceCode" label="设备编号" width="115" />
+        <el-table-column prop="updateTime" label="状态更新时间" width="170" />
         <el-table-column prop="createTime" label="下发时间" width="170"  show-overflow-tooltip />
       </el-table>
 
@@ -255,6 +262,7 @@ export default {
     getStatusText(status) {
       const map = {
         completed: '成功',
+        canceled: '已取消',
         failed: '失败',
         waiting: '等待中',
         downloading: '下发中',

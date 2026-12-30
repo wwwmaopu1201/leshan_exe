@@ -24,13 +24,16 @@ const (
 
 // ConnectionManager 管理所有设备TCP连接
 type ConnectionManager struct {
-	mu    sync.RWMutex
-	conns map[string]*DeviceConnection // key: deviceCode
+	mu       sync.RWMutex
+	sockets  map[net.Conn]struct{}
+	closing  bool
+	handlers sync.WaitGroup
+	conns    map[string]*DeviceConnection // key: deviceCode
 }
 
 func NewConnectionManager() *ConnectionManager {
 	return &ConnectionManager{
-		conns: make(map[string]*DeviceConnection),
+		sockets: make(map[net.Conn]struct{}), conns: make(map[string]*DeviceConnection),
 	}
 }
 
@@ -83,13 +86,16 @@ func (cm *ConnectionManager) HasBoundDevice(deviceID uint, code, mainboardSN str
 		if dc == nil || dc == exclude {
 			continue
 		}
-		if deviceID > 0 && dc.deviceID == deviceID {
+		dc.stateMu.RLock()
+		id, flag, codeNow := dc.deviceID, dc.deviceFlag, dc.deviceCode
+		dc.stateMu.RUnlock()
+		if deviceID > 0 && id == deviceID {
 			return true
 		}
-		if trimmedMainboardSN != "" && strings.TrimSpace(dc.deviceFlag) == trimmedMainboardSN {
+		if trimmedMainboardSN != "" && strings.TrimSpace(flag) == trimmedMainboardSN {
 			return true
 		}
-		if trimmedCode != "" && strings.TrimSpace(dc.deviceCode) == trimmedCode {
+		if trimmedCode != "" && strings.TrimSpace(codeNow) == trimmedCode {
 			return true
 		}
 	}
@@ -140,6 +146,14 @@ func (s *TCPServer) Stop() {
 		if s.listener != nil {
 			s.listener.Close()
 		}
+		cm := s.connMgr
+		cm.mu.Lock()
+		cm.closing = true
+		for conn := range cm.sockets {
+			conn.Close()
+		}
+		cm.mu.Unlock()
+		cm.handlers.Wait()
 	})
 }
 
@@ -166,7 +180,23 @@ func (s *TCPServer) serve() {
 			}
 		}
 		dc := NewDeviceConnection(conn, s.db, s.connMgr)
-		go dc.Handle()
+		cm := s.connMgr
+		cm.mu.Lock()
+		if cm.closing {
+			cm.mu.Unlock()
+			conn.Close()
+			return
+		}
+		cm.sockets[conn] = struct{}{}
+		cm.handlers.Add(1)
+		cm.mu.Unlock()
+		go func() {
+			defer cm.handlers.Done()
+			dc.Handle()
+			cm.mu.Lock()
+			delete(cm.sockets, conn)
+			cm.mu.Unlock()
+		}()
 	}
 }
 
@@ -194,15 +224,15 @@ func (s *TCPServer) offlineChecker() {
 				log.Printf("[TCP] Offline reconciliation failed: %v", err)
 			}
 			for _, dc := range s.connMgr.GetAll() {
-				if now.Sub(dc.lastHeartbeat) > ConnectionIdleTimeout {
+				if now.Sub(dc.lastSeen()) > ConnectionIdleTimeout {
 					if dc.shouldCloseAfterIdleProbe(now) {
-						emitTCPLog(s.db, "warn", true, "[TCP] Device %s connection idle timeout after probe, closing connection", dc.deviceCode)
+						emitTCPLog(s.db, "warn", true, "[TCP] Device %s connection idle timeout after probe, closing connection", dc.code())
 						dc.conn.Close()
 						continue
 					}
-					emitTCPLog(s.db, "warn", true, "[TCP] Device %s connection idle timeout, sending probe before close", dc.deviceCode)
+					emitTCPLog(s.db, "warn", true, "[TCP] Device %s connection idle timeout, sending probe before close", dc.code())
 					if err := dc.sendIdleProbe(); err != nil {
-						emitTCPLog(s.db, "warn", true, "[TCP] Device %s idle probe failed, closing connection: %v", dc.deviceCode, err)
+						emitTCPLog(s.db, "warn", true, "[TCP] Device %s idle probe failed, closing connection: %v", dc.code(), err)
 						dc.conn.Close()
 					}
 				}
@@ -220,11 +250,25 @@ func (s *TCPServer) realtimeStatusQuerier() {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
+			var wg sync.WaitGroup
+			slots := make(chan struct{}, 8)
 			for _, dc := range s.connMgr.GetAll() {
-				if err := dc.queryRealtimeStatus(); err != nil {
-					emitTCPLog(s.db, "warn", false, "[TCP] Realtime status query failed: device=%s err=%v", dc.deviceCode, err)
+				select {
+				case slots <- struct{}{}:
+				case <-s.stopCh:
+					wg.Wait()
+					return
 				}
+				wg.Add(1)
+				go func(dc *DeviceConnection) {
+					defer wg.Done()
+					defer func() { <-slots }()
+					if err := dc.queryRealtimeStatus(); err != nil {
+						emitTCPLog(s.db, "warn", false, "[TCP] Realtime status query failed: device=%s err=%v", dc.code(), err)
+					}
+				}(dc)
 			}
+			wg.Wait()
 		}
 	}
 }
@@ -266,4 +310,25 @@ func (s *TCPServer) reconcileOfflineStatuses(now time.Time) error {
 		closeDeviceRuntimeSessions(s.db, device.ID, now, "offline-reconcile")
 	}
 	return nil
+}
+
+func (cm *ConnectionManager) Active() int {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return len(cm.sockets)
+}
+func (dc *DeviceConnection) code() string {
+	dc.stateMu.RLock()
+	defer dc.stateMu.RUnlock()
+	return dc.deviceCode
+}
+func (dc *DeviceConnection) touch(now time.Time) {
+	dc.stateMu.Lock()
+	dc.lastHeartbeat = now
+	dc.stateMu.Unlock()
+}
+func (dc *DeviceConnection) lastSeen() time.Time {
+	dc.stateMu.RLock()
+	defer dc.stateMu.RUnlock()
+	return dc.lastHeartbeat
 }

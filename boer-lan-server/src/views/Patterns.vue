@@ -404,7 +404,7 @@
     </el-dialog>
 
     <el-dialog
-      title="下发队列"
+      :title="downloadHistoryMode ? '下发历史' : '下发队列'"
       :visible.sync="downloadQueueDialogVisible"
       width="980px"
       @opened="syncDownloadQueueTableHeight"
@@ -415,8 +415,9 @@
           <span>查看服务器花型下发到设备的任务状态。</span>
         </div>
         <div class="action-group">
+          <el-button size="small" type="primary" plain :disabled="downloadQueueLoading" @click="toggleDownloadHistory">{{ downloadHistoryMode ? '返回队列' : '查看下发历史' }}</el-button>
           <el-button icon="el-icon-refresh" @click="fetchDownloadQueue">刷新</el-button>
-          <el-button type="danger" plain @click="clearDownloadHistory">清理已完成</el-button>
+          <el-button v-if="!downloadHistoryMode" type="danger" plain @click="clearDownloadHistory">清理已完成</el-button>
         </div>
       </div>
 
@@ -438,10 +439,13 @@
             </span>
           </template>
         </el-table-column>
-        <el-table-column prop="progress" label="进度" width="80" align="center"  show-overflow-tooltip />
+        <el-table-column v-if="!downloadHistoryMode" prop="progress" label="进度" width="80" align="center"  show-overflow-tooltip />
         <el-table-column prop="message" label="结果信息" min-width="180" show-overflow-tooltip />
         <el-table-column prop="createTime" label="创建时间" width="170"  show-overflow-tooltip />
-        <el-table-column label="操作" width="180" align="center">
+        <el-table-column v-if="downloadHistoryMode" prop="deviceCode" label="设备编号" width="115" />
+        <el-table-column v-if="downloadHistoryMode" prop="operatorName" label="操作人" width="105" />
+        <el-table-column v-if="downloadHistoryMode" prop="updateTime" label="状态更新时间" width="170" />
+        <el-table-column v-if="!downloadHistoryMode" label="操作" width="180" align="center">
           <template slot-scope="{ row }">
             <el-button
               v-if="row.status === 'waiting' || row.status === 'downloading'"
@@ -487,7 +491,7 @@
     </el-dialog>
 
     <el-dialog
-      title="上传队列"
+      :title="uploadHistoryMode ? '上传历史' : '上传队列'"
       :visible.sync="uploadQueueDialogVisible"
       width="980px"
       @opened="syncUploadQueueTableHeight"
@@ -498,8 +502,9 @@
           <span>查看设备文件回传到服务器的任务状态。</span>
         </div>
         <div class="action-group">
+          <el-button size="small" type="primary" plain :disabled="uploadQueueLoading" @click="toggleUploadHistory">{{ uploadHistoryMode ? '返回队列' : '查看上传历史' }}</el-button>
           <el-button icon="el-icon-refresh" @click="fetchUploadQueue">刷新</el-button>
-          <el-button type="danger" plain @click="clearUploadHistory">清理已完成</el-button>
+          <el-button v-if="!uploadHistoryMode" type="danger" plain @click="clearUploadHistory">清理已完成</el-button>
         </div>
       </div>
 
@@ -521,10 +526,13 @@
             </span>
           </template>
         </el-table-column>
-        <el-table-column prop="progress" label="进度" width="80" align="center"  show-overflow-tooltip />
+        <el-table-column v-if="!uploadHistoryMode" prop="progress" label="进度" width="80" align="center"  show-overflow-tooltip />
         <el-table-column prop="message" label="结果信息" min-width="180" show-overflow-tooltip />
         <el-table-column prop="createTime" label="创建时间" width="170"  show-overflow-tooltip />
-        <el-table-column label="操作" width="180" align="center">
+        <el-table-column v-if="uploadHistoryMode" prop="deviceCode" label="设备编号" width="115" />
+        <el-table-column v-if="uploadHistoryMode" prop="operatorName" label="操作人" width="105" />
+        <el-table-column v-if="uploadHistoryMode" prop="updateTime" label="状态更新时间" width="170" />
+        <el-table-column v-if="!uploadHistoryMode" label="操作" width="180" align="center">
           <template slot-scope="{ row }">
             <el-button
               v-if="row.status === 'waiting' || row.status === 'uploading'"
@@ -684,7 +692,9 @@ export default {
       deviceFilesRequest: 0,
       refreshingDeviceIds: [],
       deviceFileSelectedRows: [],
+      downloadHistoryMode: false,
       downloadQueueList: [],
+      uploadHistoryMode: false,
       uploadQueueList: [],
       searchForm: defaultSearchForm(),
       deviceFileQuery: defaultDeviceFileQuery(),
@@ -966,6 +976,8 @@ export default {
 
         if (res.code === 0) {
           this.$message.success(`已加入上传队列，共 ${res.data.queued || 0} 个任务`)
+          this.uploadHistoryMode = false
+          this.uploadQueuePagination.page = 1
           this.uploadQueueDialogVisible = true
           await Promise.all([
             this.fetchServerPatterns(),
@@ -1041,6 +1053,7 @@ export default {
       }
     },
     openUploadQueueDialog() {
+      this.uploadHistoryMode = false
       this.uploadQueueDialogVisible = true
       this.uploadQueuePagination.page = 1
       this.fetchUploadQueue()
@@ -1102,6 +1115,7 @@ export default {
     },
     openDownloadQueueDialog() {
       this.downloadQueueDialogVisible = true
+      this.downloadHistoryMode = false
       this.downloadQueuePagination.page = 1
       this.fetchDownloadQueue()
       this.syncDownloadQueueTableHeight()
@@ -1114,13 +1128,20 @@ export default {
       this.downloadQueuePagination.page = page
       this.fetchDownloadQueue()
     },
+    toggleDownloadHistory() {
+      this.downloadHistoryMode = !this.downloadHistoryMode
+      this.downloadQueueList = []
+      this.downloadQueuePagination.page = 1
+      this.downloadQueuePagination.total = 0
+      this.fetchDownloadQueue()
+    },
     async fetchDownloadQueue() {
       if (!this.downloadQueueDialogVisible) {
         return
       }
       this.downloadQueueLoading = true
       try {
-        const res = await this.$axios.get('/pattern/queue', {
+        const res = await this.$axios.get(this.downloadHistoryMode ? '/pattern/log' : '/pattern/queue', {
           params: {
             page: this.downloadQueuePagination.page,
             pageSize: this.downloadQueuePagination.pageSize
@@ -1154,7 +1175,8 @@ export default {
         downloading: '下发中',
         paused: '已暂停',
         completed: '已完成',
-        failed: '失败'
+        failed: '失败',
+        canceled: '已取消'
       }
       return map[status] || status || '-'
     },
@@ -1198,7 +1220,7 @@ export default {
       try {
         const res = await this.$axios.delete('/pattern/queue/completed')
         if (res.code === 0) {
-          this.$message.success(`已清理 ${res.data?.affected || 0} 条历史任务`)
+          this.$message.success(`已清理 ${res.data?.affected || 0} 条队列任务，历史保留`)
           this.fetchDownloadQueue()
         }
       } catch (error) {
@@ -1214,6 +1236,13 @@ export default {
       this.uploadQueuePagination.page = page
       this.fetchUploadQueue()
     },
+    toggleUploadHistory() {
+      this.uploadHistoryMode = !this.uploadHistoryMode
+      this.uploadQueueList = []
+      this.uploadQueuePagination.page = 1
+      this.uploadQueuePagination.total = 0
+      this.fetchUploadQueue()
+    },
     async fetchUploadQueue() {
       if (!this.uploadQueueDialogVisible) {
         return
@@ -1222,6 +1251,7 @@ export default {
       try {
         const res = await this.$axios.get('/pattern/upload-queue', {
           params: {
+            history: this.uploadHistoryMode ? 1 : undefined,
             page: this.uploadQueuePagination.page,
             pageSize: this.uploadQueuePagination.pageSize
           }
@@ -1298,10 +1328,10 @@ export default {
     },
     async clearUploadHistory() {
       try {
-        await this.$confirm('确定清理已结束的上传任务记录吗？', '提示', { type: 'warning' })
+        await this.$confirm('确定从队列移除已结束的上传任务吗？上传历史会保留。', '提示', { type: 'warning' })
         const res = await this.$axios.delete('/pattern/upload-queue/completed')
         if (res.code === 0) {
-          this.$message.success(`已清理 ${res.data?.affected || 0} 条历史任务`)
+          this.$message.success(`已清理 ${res.data?.affected || 0} 条队列任务，历史保留`)
           this.fetchUploadQueue()
         }
       } catch (error) {

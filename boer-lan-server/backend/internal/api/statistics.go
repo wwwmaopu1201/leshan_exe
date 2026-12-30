@@ -18,11 +18,23 @@ import (
 )
 
 type StatisticsHandler struct {
-	db *gorm.DB
+	db      *gorm.DB
+	usage   *reportCache[[]gin.H]
+	totals  *reportCache[dashboardTotals]
+	today   *reportCache[dashboardTotals]
+	days    *reportCache[[]gin.H]
+	runtime *reportCache[[]deviceDailyRuntimeAgg]
 }
 
 func NewStatisticsHandler(db *gorm.DB) *StatisticsHandler {
-	return &StatisticsHandler{db: db}
+	return &StatisticsHandler{
+		db:      db,
+		usage:   &reportCache[[]gin.H]{},
+		totals:  &reportCache[dashboardTotals]{},
+		today:   &reportCache[dashboardTotals]{},
+		days:    &reportCache[[]gin.H]{},
+		runtime: &reportCache[[]deviceDailyRuntimeAgg]{},
+	}
 }
 
 func (h *StatisticsHandler) isSQLite() bool {
@@ -255,6 +267,16 @@ func resolveCumulativeUpTime(usage deviceDailyRuntimeAgg, processingHours, idleH
 }
 
 func (h *StatisticsHandler) loadDeviceDailyRuntimeAggs(startDate, endDate, deviceId string, deviceIDs []uint, extendTodayForOnline bool) []deviceDailyRuntimeAgg {
+	key := fmt.Sprintf("%s/%s/%q/%v/%t", startDate, endDate, deviceId, deviceIDs, extendTodayForOnline)
+	ttl := 30 * time.Second
+	if startDate == endDate {
+		ttl = 3 * time.Second
+	}
+	return readReport(h.runtime, h.db, key, ttl, func() []deviceDailyRuntimeAgg {
+		return h.queryDailyRuntime(startDate, endDate, deviceId, deviceIDs, extendTodayForOnline)
+	})
+}
+func (h *StatisticsHandler) queryDailyRuntime(startDate, endDate, deviceId string, deviceIDs []uint, extendTodayForOnline bool) []deviceDailyRuntimeAgg {
 	if strings.TrimSpace(startDate) == "" && strings.TrimSpace(endDate) == "" {
 		today := formatLocalStatsDate(time.Now())
 		startDate = today
@@ -386,6 +408,9 @@ func parseStatsDateOrDefault(raw string, fallback time.Time) time.Time {
 }
 
 func (h *StatisticsHandler) GetHomeStats(c *gin.Context) {
+	scoped := *h
+	scoped.db = requestDB(c, h.db)
+	h = &scoped
 	_, scopedDeviceIDs := h.scopeDeviceFilter(c, "", nil)
 
 	// 设备状态统计
@@ -404,7 +429,10 @@ func (h *StatisticsHandler) GetHomeStats(c *gin.Context) {
 	weeklyEfficiency := h.getWeeklyEfficiency(scopedDeviceIDs)
 
 	// 花型使用占比
-	patternUsage := h.getPatternUsage(scopedDeviceIDs)
+	patternUsage := h.cachedPatternUsage(scopedDeviceIDs)
+	if queryFailed(c, nil) {
+		return
+	}
 
 	// 设备机型占比
 	modelRatio := h.getModelRatio(scopedDeviceIDs)
@@ -417,8 +445,11 @@ func (h *StatisticsHandler) GetHomeStats(c *gin.Context) {
 
 	// 24小时设备运行状态 + 近7日产量
 	runningStatusByHour := h.getRunningStatusByHour(scopedDeviceIDs)
-	productionByDay := h.getProductionByDay(scopedDeviceIDs)
+	productionByDay := h.getHourlyProduction("", scopedDeviceIDs)
 
+	if queryFailed(c, nil) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
@@ -451,6 +482,10 @@ func (h *StatisticsHandler) getWeeklyEfficiency(deviceIDs []uint) []gin.H {
 		totalDeviceQuery = totalDeviceQuery.Where("id IN ?", deviceIDs)
 	}
 	totalDeviceQuery.Count(&totalDevices)
+	byDate := map[string][]deviceDailyRuntimeAgg{}
+	for _, row := range h.loadDeviceDailyRuntimeAggs(formatLocalStatsDate(now.AddDate(0, 0, -6)), formatLocalStatsDate(now), "", deviceIDs, true) {
+		byDate[row.Date] = append(byDate[row.Date], row)
+	}
 
 	for i := 6; i >= 0; i-- {
 		date := now.AddDate(0, 0, -i)
@@ -459,7 +494,7 @@ func (h *StatisticsHandler) getWeeklyEfficiency(deviceIDs []uint) []gin.H {
 			weekday = 7
 		}
 
-		rows := h.loadDeviceDailyRuntimeAggs(formatLocalStatsDate(date), formatLocalStatsDate(date), "", deviceIDs, true)
+		rows := byDate[formatLocalStatsDate(date)]
 
 		efficiency := 0.0
 		validDeviceCount := 0
@@ -492,18 +527,18 @@ func (h *StatisticsHandler) getPatternUsage(deviceIDs []uint) []gin.H {
 	}
 
 	patternNameExpr := "COALESCE(NULLIF(TRIM(pr.pattern_name), ''), NULLIF(TRIM(p.name), ''), '未知花型')"
-	query := h.db.Table("production_records pr").
-		Select(patternNameExpr + " as name, pr.pattern_id, COUNT(*) as count").
-		Joins("LEFT JOIN patterns p ON pr.pattern_id = p.id").
-		Where("pr.pattern_id IS NOT NULL")
+	// Aggregate on the covering index before resolving missing names. Re-group
+	// after the join because several raw names can resolve to the same label.
+	totals := h.db.Table("production_records").Select("pattern_id, pattern_name, COUNT(*) AS qty").Where("pattern_id IS NOT NULL")
 	if len(deviceIDs) > 0 {
-		query = query.Where("pr.device_id IN ?", deviceIDs)
+		totals = totals.Where("device_id IN ?", deviceIDs)
 	}
-	query.
+	totals = totals.Group("pattern_id,pattern_name")
+	h.db.Table("(?) AS pr", totals).
+		Select(patternNameExpr + " as name, pr.pattern_id, SUM(pr.qty) as count").
+		Joins("LEFT JOIN patterns p ON pr.pattern_id = p.id").
 		Group("pr.pattern_id, " + patternNameExpr).
-		Order("count DESC, name ASC").
-		Limit(10).
-		Scan(&results)
+		Order("count DESC, name ASC").Limit(10).Scan(&results)
 
 	patternUsage := make([]gin.H, 0, len(results))
 	for _, r := range results {
@@ -563,7 +598,14 @@ func (h *StatisticsHandler) getTopProduction(deviceIDs []uint) []gin.H {
 	if len(deviceIDs) > 0 {
 		query = query.Where("pr.device_id IN ?", deviceIDs)
 	}
-	query.Group("pr.device_id, d.name").Order("total DESC").Limit(3).Scan(&results)
+	// On SQLite grouping by the plain device key can select a full scan of
+	// the device index instead of the seven-day range. Unary + only changes
+	// index eligibility, not the integer value.
+	groupBy := "pr.device_id, d.name"
+	if h.isSQLite() {
+		groupBy = "+pr.device_id, d.name"
+	}
+	query.Group(groupBy).Order("total DESC").Limit(3).Scan(&results)
 
 	topProduction := make([]gin.H, 0)
 	for _, r := range results {
@@ -757,60 +799,45 @@ func (h *StatisticsHandler) getRunningStatusByHour(deviceIDs []uint) []gin.H {
 	return result
 }
 
-func (h *StatisticsHandler) getProductionByDay(deviceIDs []uint) []gin.H {
-	startDate := time.Now().AddDate(0, 0, -6).Format("2006-01-02")
-	var rows []struct {
-		Date  string
-		Value int
-	}
+type dashboardTotals struct {
+	Pieces       int
+	ThreadLength float64
+}
 
-	dateExpr := h.localDateExpr("record_date")
-	query := h.db.Model(&model.ProductionRecord{}).
-		Select(fmt.Sprintf("%s as date, COALESCE(SUM(pieces), 0) as value", dateExpr)).
-		Where(fmt.Sprintf("%s >= ?", dateExpr), startDate)
-	if len(deviceIDs) > 0 {
-		query = query.Where("device_id IN ?", deviceIDs)
+// Merge reads within two seconds, below the five-second UI poll interval. The historical portion has no lower date bound:
+// legacy rows with a missing date and future-dated records still count.
+func (h *StatisticsHandler) dashboardVolume(deviceId string, ids []uint) (dashboardTotals, dashboardTotals) {
+	today := formatLocalStatsDate(time.Now())
+	expr := h.localDateExpr("record_date")
+	sum := func(condition string) dashboardTotals {
+		var row dashboardTotals
+		applyDashboardDeviceFilter(h.db.Model(&model.ProductionRecord{}), deviceId, ids).
+			Where(condition, today).Select("COALESCE(SUM(pieces),0) AS pieces, COALESCE(SUM(thread_length),0) AS thread_length").Scan(&row)
+		return row
 	}
-	query.Group(dateExpr).Order("date ASC").Scan(&rows)
-
-	valueMap := make(map[string]int, len(rows))
-	for _, row := range rows {
-		valueMap[row.Date] = row.Value
-	}
-
-	result := make([]gin.H, 0, 7)
-	now := time.Now()
-	for i := 6; i >= 0; i-- {
-		day := now.AddDate(0, 0, -i)
-		key := day.Format("2006-01-02")
-		value := valueMap[key]
-		result = append(result, gin.H{
-			"date":  day.Format("01-02"),
-			"value": value,
-		})
-	}
-	return result
+	key := fmt.Sprintf("%s/%q/%v", today, deviceId, ids)
+	past := readReport(h.totals, h.db, key, 30*time.Second, func() dashboardTotals {
+		return sum("(" + expr + " <> ? OR " + expr + " IS NULL)")
+	})
+	current := readReport(h.today, h.db, key, 2*time.Second, func() dashboardTotals { return sum(expr + " = ?") })
+	return dashboardTotals{Pieces: past.Pieces + current.Pieces, ThreadLength: past.ThreadLength + current.ThreadLength}, current
 }
 
 func (h *StatisticsHandler) GetDashboardData(c *gin.Context) {
+	scoped := *h
+	scoped.db = requestDB(c, h.db)
+	h = &scoped
 	deviceId, deviceIDs := h.resolveDashboardDeviceScope(c)
 
-	var totalPieces int
-	var todayPieces int
-	var threadLength float64
+	if queryFailed(c, nil) {
+		return
+	}
+	totals, today := h.dashboardVolume(deviceId, deviceIDs)
+	if queryFailed(c, nil) {
+		return
+	}
+	totalPieces, todayPieces, threadLength := totals.Pieces, today.Pieces, totals.ThreadLength
 	var avgUsedThreadLength float64
-
-	summaryQuery := applyDashboardDeviceFilter(h.db.Model(&model.ProductionRecord{}), deviceId, deviceIDs)
-	summaryQuery.Select("COALESCE(SUM(pieces), 0)").Scan(&totalPieces)
-	summaryQuery.Select("COALESCE(SUM(thread_length), 0)").Scan(&threadLength)
-
-	recordDateExpr := h.localDateExpr("record_date")
-	todayQuery := applyDashboardDeviceFilter(
-		h.db.Model(&model.ProductionRecord{}).Where(fmt.Sprintf("%s = ?", recordDateExpr), formatLocalStatsDate(time.Now())),
-		deviceId,
-		deviceIDs,
-	)
-	todayQuery.Select("COALESCE(SUM(pieces), 0)").Scan(&todayPieces)
 
 	var todayProcessingTime, todayRuntimeTime float64
 	for _, item := range h.loadDeviceDailyRuntimeAggs(formatLocalStatsDate(time.Now()), formatLocalStatsDate(time.Now()), deviceId, deviceIDs, true) {
@@ -835,11 +862,14 @@ func (h *StatisticsHandler) GetDashboardData(c *gin.Context) {
 
 	spindleSpeed := h.getDashboardSpindleSpeed(deviceId, deviceIDs)
 
-	// 近10天产量趋势
+	// 近7天产量趋势
 	hourlyProduction := h.getHourlyProduction(deviceId, deviceIDs)
 	// 近7天运行/加工时长趋势 + 近7天使用率趋势
 	runningProcessingTrend, utilizationTrend := h.getRuntimeAndUtilizationTrends(deviceId, deviceIDs, 0)
 
+	if queryFailed(c, nil) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
@@ -1013,6 +1043,10 @@ func (h *StatisticsHandler) getDashboardSpindleSpeed(deviceId string, deviceIDs 
 }
 
 func (h *StatisticsHandler) getHourlyProduction(deviceId string, deviceIDs []uint) []gin.H {
+	key := fmt.Sprintf("%s/%q/%v", formatLocalStatsDate(time.Now()), deviceId, deviceIDs)
+	return readReport(h.days, h.db, key, 30*time.Second, func() []gin.H { return h.queryHourlyProduction(deviceId, deviceIDs) })
+}
+func (h *StatisticsHandler) queryHourlyProduction(deviceId string, deviceIDs []uint) []gin.H {
 	startDate := time.Now().AddDate(0, 0, -6).Format("2006-01-02")
 	recordDateExpr := h.localDateExpr("record_date")
 	query := applyDashboardDeviceFilter(h.db.Model(&model.ProductionRecord{}), deviceId, deviceIDs).
@@ -1138,6 +1172,9 @@ func (h *StatisticsHandler) getRuntimeAndUtilizationTrends(deviceId string, devi
 }
 
 func (h *StatisticsHandler) GetSalaryStats(c *gin.Context) {
+	scoped := *h
+	scoped.db = requestDB(c, h.db)
+	h = &scoped
 	startDate := c.Query("startDate")
 	endDate := c.Query("endDate")
 	employeeId := c.Query("employeeId")
@@ -1276,6 +1313,9 @@ func (h *StatisticsHandler) GetSalaryStats(c *gin.Context) {
 		"averageSalary": averageSalary,
 	}
 
+	if queryFailed(c, nil) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
@@ -1366,6 +1406,9 @@ func (h *StatisticsHandler) GetSalaryDetail(c *gin.Context) {
 }
 
 func (h *StatisticsHandler) GetProcessOverview(c *gin.Context) {
+	scoped := *h
+	scoped.db = requestDB(c, h.db)
+	h = &scoped
 	startDate := c.Query("startDate")
 	endDate := c.Query("endDate")
 	deviceId := c.Query("deviceId")
@@ -1553,6 +1596,9 @@ func (h *StatisticsHandler) GetProcessOverview(c *gin.Context) {
 		"avgEfficiency": avgEfficiency,
 	}
 
+	if queryFailed(c, nil) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
@@ -1701,6 +1747,9 @@ func (h *StatisticsHandler) GetDevicePatternStats(c *gin.Context) {
 }
 
 func (h *StatisticsHandler) GetDurationStats(c *gin.Context) {
+	scoped := *h
+	scoped.db = requestDB(c, h.db)
+	h = &scoped
 	startDate := c.Query("startDate")
 	endDate := c.Query("endDate")
 	deviceId := c.Query("deviceId")
@@ -1962,6 +2011,9 @@ func (h *StatisticsHandler) GetDurationStats(c *gin.Context) {
 		})
 	}
 
+	if queryFailed(c, nil) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
@@ -1981,6 +2033,9 @@ func (h *StatisticsHandler) GetDurationStats(c *gin.Context) {
 }
 
 func (h *StatisticsHandler) GetAlarmStats(c *gin.Context) {
+	scoped := *h
+	scoped.db = requestDB(c, h.db)
+	h = &scoped
 	startDate := c.Query("startDate")
 	endDate := c.Query("endDate")
 	deviceId := c.Query("deviceId")
@@ -2130,6 +2185,9 @@ func (h *StatisticsHandler) GetAlarmStats(c *gin.Context) {
 		"resolvedRate":    resolvedRate,
 	}
 
+	if queryFailed(c, nil) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{

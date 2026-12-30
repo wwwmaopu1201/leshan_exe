@@ -512,8 +512,8 @@ func (h *PatternHandler) UploadDeviceFilesToServer(c *gin.Context) {
 		tasks = append(tasks, model.UploadTask{DeviceFileID: file.ID, DeviceID: device.ID, Status: "waiting", Message: "等待回传", OperatorID: userID,
 			ConflictMode: string(conflictMode), TargetName: strings.TrimSpace(req.RenameNames[strconv.FormatUint(uint64(file.ID), 10)]), FileSnapshot: string(snapshot)})
 	}
-	if err := h.db.Create(&tasks).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": "保存回传任务失败"})
+	if err := enqueueTransfers(h.db, tasks); err != nil {
+		transferError(c, "保存回传任务失败", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"total": len(tasks), "queued": len(tasks)}, "message": "已加入上传队列"})
@@ -620,8 +620,19 @@ func (h *PatternHandler) findUploadPatternConflicts(deviceID uint, files []model
 }
 
 func (h *PatternHandler) GetUploadQueue(c *gin.Context) {
+	if c.Query("history") == "1" {
+		if h.db.Dialector.Name() != "sqlite" {
+			c.JSON(400, gin.H{"code": 400, "message": "当前数据库不支持上传历史"})
+			return
+		}
+		h.transferHistory(c, "upload")
+		return
+	}
 	query := h.db.Model(&model.UploadTask{})
-	scope := h.getCurrentUserScope(c)
+	scope, ok := h.transferScope(c)
+	if !ok {
+		return
+	}
 
 	if !scope.All {
 		allowedDeviceIDs, err := h.queryScopedDeviceIDs(scope)

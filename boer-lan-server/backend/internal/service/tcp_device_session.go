@@ -53,6 +53,10 @@ func (dc *DeviceConnection) startHandshakeLoop() {
 			case now := <-ticker.C:
 				// Heartbeats alone mark the protocol as established, but the
 				// device is only identified once its flag binds a record.
+				if !dc.isBound() && now.Sub(dc.lastSeen()) > ConnectionIdleTimeout {
+					dc.conn.Close()
+					return
+				}
 				if dc.isBound() {
 					continue
 				}
@@ -289,9 +293,16 @@ func (dc *DeviceConnection) resolveExistingDevice(device *model.Device, code, ma
 }
 
 func (dc *DeviceConnection) bindDeviceRecord(device model.Device, reason string) {
+	if dc.deviceID != device.ID || dc.deviceCode != strings.TrimSpace(device.Code) {
+		dc.flushTelemetry()
+		dc.runtimeValues = nil
+		dc.runtimeWrittenAt = time.Time{}
+	}
+	dc.stateMu.Lock()
 	oldCode := strings.TrimSpace(dc.deviceCode)
 	dc.deviceCode = strings.TrimSpace(device.Code)
 	dc.deviceID = device.ID
+	dc.stateMu.Unlock()
 	if strings.TrimSpace(device.Name) != "" {
 		dc.deviceName = strings.TrimSpace(device.Name)
 	}
@@ -559,6 +570,40 @@ func (dc *DeviceConnection) updateDeviceRuntime(updates map[string]interface{}) 
 	if dc.deviceID == 0 {
 		return
 	}
+	if dc.batchTelemetry && len(updates) > 0 {
+		// Never defer status transitions, counters used for production or alarms.
+		for key := range updates {
+			switch key {
+			case "current_speed", "needle_count_value", "high_point_value", "low_point_value", "max_speed_value":
+			default:
+				dc.flushTelemetry()
+				dc.persistRuntime(updates)
+				return
+			}
+		}
+		if dc.pendingTelemetry == nil {
+			dc.pendingTelemetry = map[string]interface{}{}
+			dc.flushAt = time.Now().Add(time.Second)
+		}
+		for k, v := range updates {
+			dc.pendingTelemetry[k] = v
+		}
+		return
+	}
+	dc.persistRuntime(updates)
+}
+func (dc *DeviceConnection) flushTelemetry() {
+	if len(dc.pendingTelemetry) == 0 {
+		return
+	}
+	values := dc.pendingTelemetry
+	dc.pendingTelemetry = nil
+	if dc.connMgr != nil && dc.connMgr.Get(dc.deviceCode) != dc {
+		return
+	}
+	dc.persistRuntime(values)
+}
+func (dc *DeviceConnection) persistRuntime(updates map[string]interface{}) {
 	dc.runtimeStateMu.Lock()
 	defer dc.runtimeStateMu.Unlock()
 	now := time.Now()

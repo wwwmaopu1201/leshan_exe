@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -172,8 +173,12 @@ func EnsureActiveAccount(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 
-		active, err := checkUserActiveStatus(db, userID)
+		active, err := checkUserActiveStatus(requestDB(c, db), userID)
 		if err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				queryFailed(c, err)
+				return
+			}
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"code":    401,
 				"message": "账号认证失效，请重新登录",
@@ -212,8 +217,12 @@ func RequirePermission(db *gorm.DB, required ...string) gin.HandlerFunc {
 			return
 		}
 
-		allowed, err := hasPermissionForUser(db, userID, roleName, required...)
+		allowed, err := hasPermissionForUser(requestDB(c, db), userID, roleName, required...)
 		if err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				queryFailed(c, err)
+				return
+			}
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"code":    401,
 				"message": "账号认证失效，请重新登录",

@@ -125,41 +125,57 @@ func persistDebugLogs() {
 
 type debugOutputState struct {
 	enabled   bool
-	checkedAt time.Time
+	refreshAt time.Time
 }
 
 var debugOutputCacheMu sync.Mutex
 var debugOutputCache = make(map[*gorm.DB]debugOutputState)
 
+func InvalidateDebugOutput(db *gorm.DB) {
+	debugOutputCacheMu.Lock()
+	delete(debugOutputCache, db)
+	debugOutputCacheMu.Unlock()
+}
+
 // The switch rarely changes; avoid one config read per persisted batch.
 func isDebugOutputEnabled(db *gorm.DB, key *gorm.DB) bool {
 	debugOutputCacheMu.Lock()
 	defer debugOutputCacheMu.Unlock()
-	if state, ok := debugOutputCache[key]; ok && time.Since(state.checkedAt) < 5*time.Second {
+	if state, ok := debugOutputCache[key]; ok && time.Now().Before(state.refreshAt) {
 		return state.enabled
 	}
-	enabled := readDebugOutputEnabled(db)
-	debugOutputCache[key] = debugOutputState{enabled: enabled, checkedAt: time.Now()}
+	enabled, err := readDebugOutputEnabled(db)
+	if err != nil && err != gorm.ErrRecordNotFound {
+		// A timed-out refresh must not re-enable debug writes or trigger a retry storm.
+		if previous, ok := debugOutputCache[key]; ok {
+			enabled = previous.enabled
+		} else {
+			enabled = false
+		}
+		debugOutputCache[key] = debugOutputState{enabled: enabled, refreshAt: time.Now().Add(5 * time.Second)}
+		return enabled
+	}
+	debugOutputCache[key] = debugOutputState{enabled: enabled, refreshAt: time.Now().Add(time.Minute)}
 	return enabled
 }
 
-func readDebugOutputEnabled(db *gorm.DB) bool {
+func readDebugOutputEnabled(db *gorm.DB) (bool, error) {
 	var config model.ServerConfig
 	if err := db.Where("key = ?", debugOutputEnabledConfigKey).First(&config).Error; err != nil {
-		return true
+		return true, err
 	}
 
 	value := strings.ToLower(strings.TrimSpace(config.Value))
 	if value == "" {
-		return true
+		return true, nil
 	}
 	switch value {
 	case "1", "true", "yes", "on":
-		return true
+		return true, nil
 	case "0", "false", "no", "off":
-		return false
+		return false, nil
 	default:
-		return true
+		return true, nil
 	}
 }
 

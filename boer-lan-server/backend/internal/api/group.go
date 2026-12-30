@@ -39,6 +39,9 @@ func (h *GroupHandler) getRootGroup() (*model.Group, error) {
 
 // GetGroupTree 获取分组树
 func (h *GroupHandler) GetGroupTree(c *gin.Context) {
+	scoped := *h
+	scoped.db = requestDB(c, h.db)
+	h = &scoped
 	if _, err := ensureGroupsUnderTotalIfExists(h.db); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -94,6 +97,9 @@ func (h *GroupHandler) GetGroupTree(c *gin.Context) {
 	}
 	roots = attachChildren(roots)
 
+	if queryFailed(c, nil) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": roots,

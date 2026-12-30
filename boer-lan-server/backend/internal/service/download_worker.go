@@ -44,18 +44,21 @@ func (w *DownloadTaskWorker) Stop() {
 	})
 }
 
+// Without a device-side request ID we cannot tell whether the last write
+// succeeded before shutdown. Never replay it without operator confirmation.
+func (w *DownloadTaskWorker) recoverInterrupted() error {
+	return w.db.Model(&model.DownloadTask{}).Where("status = ?", "downloading").Updates(map[string]interface{}{
+		"status": "paused", "message": "服务重启，下发结果待确认，请核对设备后继续或取消",
+	}).Error
+}
+
 func (w *DownloadTaskWorker) loop() {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
-	_ = w.db.Model(&model.DownloadTask{}).
-		Where("status = ?", "downloading").
-		Updates(map[string]interface{}{
-			"status":   "waiting",
-			"progress": 0,
-			"message":  "等待下发",
-		}).Error
-
+	if err := w.recoverInterrupted(); err != nil {
+		log.Printf("download recovery failed: %v", err)
+	}
 	_ = w.processOnce()
 
 	for {
@@ -168,7 +171,7 @@ func (w *DownloadTaskWorker) runTask(taskID, deviceID uint) {
 
 	if err := w.transfer.ExecuteDownloadTask(taskID); err != nil {
 		log.Printf("download task %d failed: %v", taskID, err)
-		message := "下发失败，请检查设备连接后重试"
+		message := "下发失败：" + transferFailureReason(err)
 
 		if updateErr := w.db.Model(&model.DownloadTask{}).
 			Where("id = ? AND status = ?", taskID, "downloading").
@@ -195,7 +198,7 @@ func (w *DownloadTaskWorker) hasQueueSlotExpired(task model.DownloadTask, now ti
 
 func (w *DownloadTaskWorker) updateTaskMessage(taskID uint, status, message string) error {
 	return w.db.Model(&model.DownloadTask{}).
-		Where("id = ? AND status = ?", taskID, status).
+		Where("id = ? AND status = ? AND (message IS NULL OR message <> ?)", taskID, status, message).
 		UpdateColumn("message", message).Error
 }
 

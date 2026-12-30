@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -81,6 +82,9 @@ func (h *AuthHandler) recordLoginLog(c *gin.Context, userID uint, username, clie
 }
 
 func (h *AuthHandler) Login(c *gin.Context) {
+	scoped := *h
+	scoped.db = requestDB(c, h.db)
+	h = &scoped
 	var req LoginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -96,6 +100,10 @@ func (h *AuthHandler) Login(c *gin.Context) {
 
 	var user model.User
 	if err := h.db.Where("username = ?", req.Username).First(&user).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			queryFailed(c, err)
+			return
+		}
 		h.recordLoginLog(c, 0, req.Username, clientVersion, "失败")
 		c.JSON(http.StatusUnauthorized, gin.H{
 			"code":    401,
@@ -135,6 +143,9 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	}
 
 	// 记录登录日志
+	if queryFailed(c, nil) {
+		return
+	}
 	h.recordLoginLog(c, user.ID, user.Username, clientVersion, "成功")
 
 	serverVersion := version.Resolve()

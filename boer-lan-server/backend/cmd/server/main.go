@@ -166,6 +166,21 @@ func newGORMLogger(level logger.LogLevel) logger.Interface {
 	)
 }
 
+// The desktop launcher owns the only writer. Standalone and development
+// processes must remain independent of their terminal's stdin.
+func desktopLifetime(input io.Reader) context.Context {
+	if os.Getenv("BOERLAN_PARENT_PIPE") != "1" {
+		return context.Background()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		_, err := io.Copy(io.Discard, input)
+		log.Printf("[lifecycle] desktop pipe closed pid=%d err=%v, stopping", os.Getpid(), err)
+		cancel()
+	}()
+	return ctx
+}
+
 func main() {
 	runtimeLogSettings = resolveLogSettings()
 	logFile := setupLogging(runtimeLogSettings)
@@ -173,6 +188,9 @@ func main() {
 		defer logFile.Close()
 	}
 
+	lifetime := desktopLifetime(os.Stdin)
+	log.Printf("[lifecycle] started pid=%d parent=%d managed=%t", os.Getpid(), os.Getppid(), lifetime.Done() != nil)
+	defer log.Printf("[lifecycle] stopped pid=%d", os.Getpid())
 	if shouldSkipTrialValidation() {
 		log.Printf("Trial validation skipped in development mode")
 	} else {
@@ -193,12 +211,19 @@ func main() {
 		log.Fatalf("Failed to listen on device port %d (another server process may still be running): %v", service.TCPPort, err)
 	}
 
+	defer tcpListener.Close()
+	if lifetime.Err() != nil {
+		return
+	}
 	// Load config
 	loadConfig()
 
 	// Initialize database
 	initDB()
 	defer closeDatabase(db)
+	if lifetime.Err() != nil {
+		return
+	}
 	applyServerConfigOverrides()
 	persistRuntimePort()
 
@@ -224,6 +249,9 @@ func main() {
 
 	patternTransfer := service.NewPatternTransferService(db, tcpServer.ConnectionManager())
 
+	monitorCtx, stopMonitor := context.WithCancel(lifetime)
+	defer stopMonitor()
+	go api.Monitor(monitorCtx, db, tcpServer.ConnectionManager())
 	// Setup routes
 	api.SetupRouter(r, db, config.JWT.Secret, config.JWT.Expire, config.Server.Port, patternTransfer, tcpServer.ConnectionManager())
 
@@ -244,6 +272,7 @@ func main() {
 	httpServer := &http.Server{
 		Addr:              addr,
 		Handler:           r,
+		BaseContext:       func(net.Listener) context.Context { return lifetime },
 		ReadHeaderTimeout: 30 * time.Second,
 		ReadTimeout:       5 * time.Minute,
 		WriteTimeout:      30 * time.Minute,
@@ -253,6 +282,24 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to listen on %s: %v", addr, err)
 	}
+	defer listener.Close()
+	// Shutdown closes the listener, which releases Serve and cancels backfill.
+	// Wait for HTTP handlers before the deferred database cleanup runs.
+	drained := make(chan struct{})
+	detach := context.AfterFunc(lifetime, func() {
+		defer close(drained)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(ctx); err != nil {
+			log.Printf("[lifecycle] HTTP drain failed: %v", err)
+			_ = httpServer.Close()
+		}
+	})
+	defer func() {
+		if !detach() {
+			<-drained
+		}
+	}()
 	log.Printf("Server listening on %s; production history repair will run in background", addr)
 	if err := serveHTTPWithProductionBackfill(httpServer, listener, db); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Failed to start server: %v", err)
@@ -264,6 +311,11 @@ func serveHTTPWithProductionBackfill(server *http.Server, listener net.Listener,
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		if database.Dialector.Name() == "sqlite" && database.Migrator().HasTable("transfer_migration_v1") {
+			if err := service.BackfillTransferHistory(database.WithContext(ctx)); err != nil {
+				log.Printf("Transfer history backfill interrupted: %v", err)
+			}
+		}
 		service.PurgeDeletedDevicePatternFiles(database.WithContext(ctx))
 		service.BackfillProductionDerivedData(database.WithContext(ctx))
 	}()
@@ -475,6 +527,27 @@ func initDB() {
 			log.Fatalf("Failed to auto migrate %T: %v", entity, err)
 		}
 		log.Printf("Database migration completed: %T (%s)", entity, time.Since(started))
+	}
+	if db.Dialector.Name() == "sqlite" {
+		started := time.Now()
+		if err := service.InstallTransferHistory(db); err != nil {
+			log.Fatalf("Transfer history migration failed: %v", err)
+		}
+		log.Printf("Transfer history schema ready in %s", time.Since(started))
+		for _, stmt := range []string{
+			"CREATE INDEX IF NOT EXISTS idx_production_local_day_device ON production_records(substr(CAST(record_date AS TEXT), 1, 10), device_id,pieces)",
+			"CREATE INDEX IF NOT EXISTS idx_prod_active_day ON production_records(deleted_at,substr(CAST(record_date AS TEXT), 1, 10),device_id)",
+			"CREATE INDEX IF NOT EXISTS idx_prod_pattern_totals ON production_records(pattern_id,pattern_name,device_id)",
+			"CREATE INDEX IF NOT EXISTS idx_prod_latest ON production_records(deleted_at, record_date DESC, created_at DESC, id DESC)",
+			"CREATE INDEX IF NOT EXISTS idx_prod_device_latest ON production_records(device_id, deleted_at, record_date DESC, created_at DESC, id DESC)",
+			"CREATE INDEX IF NOT EXISTS idx_prod_volume ON production_records(deleted_at, device_id, substr(CAST(record_date AS TEXT), 1, 10), pieces, thread_length)",
+			"CREATE INDEX IF NOT EXISTS idx_debug_recent ON debug_logs(created_at DESC)",
+			"CREATE INDEX IF NOT EXISTS idx_debug_level_recent ON debug_logs(level, created_at DESC)",
+		} {
+			if err := db.Exec(stmt).Error; err != nil {
+				log.Printf("Dashboard index unavailable: %v", err)
+			}
+		}
 	}
 	if err := ensureDeviceIdentityIndexes(db); err != nil {
 		log.Fatalf("Failed to ensure device identity indexes: %v", err)

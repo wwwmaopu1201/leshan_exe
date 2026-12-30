@@ -43,6 +43,8 @@ type productionResolution struct {
 }
 
 func (dc *DeviceConnection) syncProductionSnapshot(snapshot productionSnapshot) (*model.ProductionRecord, bool, error) {
+	productionInFlight.Add(1)
+	defer productionInFlight.Add(-1)
 	// Retry the whole transaction, never a statement inside a failed transaction.
 	for attempt := 0; ; attempt++ {
 		record, created, err := dc.syncProductionSnapshotOnce(snapshot)
@@ -244,13 +246,28 @@ func BackfillProductionDerivedData(db *gorm.DB) {
 			break
 		}
 
+		if !yieldToLiveTraffic(db) {
+			return
+		}
+		complete, err := completeProductionRows(db, records)
+		if err != nil {
+			log.Printf("Production backfill precheck failed: %v", err)
+			return
+		}
 		for i := range records {
 			if err := db.Statement.Context.Err(); err != nil {
 				log.Printf("Production backfill stopped: %v", err)
 				return
 			}
+			if !yieldToLiveTraffic(db) {
+				return
+			}
 			record := records[i]
 			processedCount++
+			if complete[record.ID] {
+				lastID = record.ID
+				continue
+			}
 			// Bound a repair transaction and yield between records. Live production
 			// has higher queue priority and readers never share this writer pool.
 			ctx, cancel := context.WithTimeout(db.Statement.Context, 2*time.Second)
@@ -278,7 +295,12 @@ func BackfillProductionDerivedData(db *gorm.DB) {
 				log.Printf("Production backfill progress: processed=%d last_id=%d max_id=%d updated=%d salary_created=%d skipped=%d elapsed=%s", processedCount, record.ID, maxID, updatedCount, salaryBackfilled, skippedCount, time.Since(started))
 				lastProgress = time.Now()
 			}
-			timer := time.NewTimer(10 * time.Millisecond)
+			// Yield more often under live load, but avoid a fixed 10 ms penalty for every idle record.
+			delay := 2 * time.Millisecond
+			if ProductionInFlight() > 0 || sqlitequeue.Inspect(db).Queued > 0 {
+				delay = 10 * time.Millisecond
+			}
+			timer := time.NewTimer(delay)
 			select {
 			case <-db.Statement.Context.Done():
 				timer.Stop()
@@ -294,6 +316,37 @@ func BackfillProductionDerivedData(db *gorm.DB) {
 	}
 
 	log.Printf("Production backfill completed: processed=%d updated=%d salary_created=%d skipped=%d elapsed=%s", processedCount, updatedCount, salaryBackfilled, skippedCount, time.Since(started))
+}
+
+// Only skip rows with all derivable fields present and an exact salary match.
+// Missing links, zero prices, and legacy aggregates still use the transaction path.
+func completeProductionRows(db *gorm.DB, records []model.ProductionRecord) (map[uint]bool, error) {
+	candidates := make(map[uint]*model.ProductionRecord)
+	ids := make([]uint, 0, len(records))
+	for i := range records {
+		r := &records[i]
+		if r.DeviceID == 0 || r.EmployeeID == 0 || r.PatternID == 0 || r.Pieces <= 0 || r.UnitPrice <= 0 || strings.TrimSpace(r.PatternName) == "" || strings.TrimSpace(r.OrderNo) == "" {
+			continue
+		}
+		candidates[r.ID] = r
+		ids = append(ids, r.ID)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var salaries []model.SalaryRecord
+	if err := db.Where("source_production_id IN ?", ids).Find(&salaries).Error; err != nil {
+		return nil, err
+	}
+	done := make(map[uint]bool)
+	for _, salary := range salaries {
+		if salary.SourceProductionID != nil {
+			if record := candidates[*salary.SourceProductionID]; record != nil && salaryRecordMatchesProduction(salary, record) {
+				done[record.ID] = true
+			}
+		}
+	}
+	return done, nil
 }
 
 func backfillSingleProductionRecord(db *gorm.DB, record *model.ProductionRecord) (bool, bool, error) {

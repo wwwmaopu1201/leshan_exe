@@ -78,16 +78,23 @@ func (w *UploadTaskWorker) runTask(task model.UploadTask) {
 	}
 	var pattern *model.Pattern
 	if err == nil {
+		var lastProgress time.Time
 		pattern, err = w.transfer.uploadPatternWithProgress(device, file, task.OperatorID, NormalizeUploadConflictMode(task.ConflictMode), task.TargetName, func(progress int) {
+			if time.Since(lastProgress) < time.Second {
+				return
+			}
+			lastProgress = time.Now()
 			w.db.Model(&model.UploadTask{}).Where("id = ? AND status = ?", task.ID, "uploading").Update("progress", progress)
 		})
 	}
 	updates := map[string]interface{}{"status": "completed", "progress": 100, "message": "回传完成"}
 	if err != nil {
 		log.Printf("upload task %d (%s) failed: %v", task.ID, file.FileName, err)
-		updates = map[string]interface{}{"status": "failed", "message": "回传失败，请检查设备连接和花型文件后重试"}
+		updates = map[string]interface{}{"status": "failed", "message": "回传失败：" + transferFailureReason(err)}
 	} else {
 		updates["pattern_id"] = pattern.ID
 	}
-	w.db.Model(&model.UploadTask{}).Where("id = ? AND status = ?", task.ID, "uploading").Updates(updates)
+	if e := w.db.Model(&model.UploadTask{}).Where("id = ? AND status = ?", task.ID, "uploading").Updates(updates).Error; e != nil {
+		log.Printf("upload task %d final status error: %v", task.ID, e)
+	}
 }

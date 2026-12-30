@@ -13,6 +13,7 @@
       </div>
     </div>
 
+    <el-alert v-if="stale" type="warning" :closable="false" :title="stale + '刷新失败，数据可能已过期，正在自动重试'" />
     <div class="summary-grid">
       <div class="summary-card primary">
         <div class="summary-card__icon">
@@ -121,6 +122,11 @@ export default {
       },
       debugLogs: [],
       timer: null,
+      refreshing: false,
+      failures: 0,
+      retryAt: 0,
+      stale: '',
+      logSeq: 0,
       logLoading: false,
       logLevel: '',
       lastUpdatedAt: ''
@@ -136,7 +142,7 @@ export default {
   mounted() {
     this.reloadAll()
     this.timer = setInterval(() => {
-      this.reloadAll({ silent: true })
+      if (Date.now() >= this.retryAt) this.reloadAll({ silent: true })
     }, 5000)
   },
   beforeDestroy() {
@@ -146,38 +152,49 @@ export default {
   },
   methods: {
     async reloadAll(options = {}) {
-      await Promise.all([
-        this.loadStats(),
-        this.loadDebugLogs(options)
-      ])
-      this.lastUpdatedAt = this.formatClock(new Date())
+      if (this.refreshing) return
+      this.refreshing = true
+      try {
+        const [stats, logs] = await Promise.all([this.loadStats(), this.loadDebugLogs(options)])
+        this.stale = [!stats && '系统统计', !logs && '调试日志'].filter(Boolean).join('、')
+        this.failures = this.stale ? Math.min(this.failures + 1, 3) : 0
+        this.retryAt = this.failures ? Date.now() + 5000 * 2 ** (this.failures - 1) : 0
+        if (!this.stale) this.lastUpdatedAt = this.formatClock(new Date())
+      } finally {
+        this.refreshing = false
+      }
     },
     async loadStats() {
       try {
-        const res = await this.$axios.get('/system/stats')
+        const res = await this.$axios.get('/system/stats', { timeout: 7000, suppressErrorMessage: true })
         if (res.code === 0) {
           this.stats = {
             ...this.stats,
             ...res.data
           }
+          return true
         }
       } catch (error) {
         console.error('加载统计信息失败', error)
       }
     },
     async loadDebugLogs(options = {}) {
+      const seq = ++this.logSeq
       if (!options.silent) {
         this.logLoading = true
       }
       try {
         const res = await this.$axios.get('/system/logs', {
+          timeout: 7000,
+          suppressErrorMessage: !!options.silent,
           params: {
             limit: 80,
             level: this.logLevel || undefined
           }
         })
         if (res.code === 0) {
-          this.debugLogs = Array.isArray(res.data) ? res.data : []
+          if (seq === this.logSeq) this.debugLogs = Array.isArray(res.data) ? res.data : []
+          return true
         }
       } catch (error) {
         console.error('加载调试日志失败', error)
@@ -193,6 +210,7 @@ export default {
           type: 'warning'
         })
         await this.$axios.delete('/system/logs')
+        this.logSeq++
         this.debugLogs = []
         this.$message.success('日志已清空')
       } catch (error) {

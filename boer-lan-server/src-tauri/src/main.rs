@@ -47,9 +47,8 @@ struct TrialStatus {
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const DEFAULT_HTTP_PORT: u16 = 8088;
 const DEVICE_TCP_PORT: u16 = 38400;
-const PORT_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+const BACKEND_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const TRIAL_DURATION_DAYS: u64 = 99_999_999_999_999;
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 const TRIAL_DURATION_SECONDS: u64 = TRIAL_DURATION_DAYS * SECONDS_PER_DAY;
@@ -396,128 +395,32 @@ fn inspect_trial_status(app: &tauri::AppHandle) -> TrialStatus {
     }
 }
 
-fn hidden_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
-fn backend_ports(port_file: &PathBuf) -> Vec<u16> {
-    let mut ports = vec![DEFAULT_HTTP_PORT, DEVICE_TCP_PORT];
-    if let Ok(port) = fs::read_to_string(port_file)
-        .map_err(|err| err.to_string())
-        .and_then(|raw| parse_backend_port(&raw))
-    {
-        if !ports.contains(&port) {
-            ports.push(port);
-        }
-    }
-    ports
-}
-
-fn port_is_free(port: u16) -> bool {
-    TcpListener::bind(("0.0.0.0", port)).is_ok()
-}
-
-#[cfg(target_os = "windows")]
-fn listening_pids(port: u16) -> Vec<u32> {
-    let output = match hidden_command("netstat").args(["-ano", "-p", "tcp"]).output() {
-        Ok(output) => output,
-        Err(_) => return Vec::new(),
-    };
-    let suffix = format!(":{port}");
-    let mut pids = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        // 协议 本地地址 外部地址 状态 PID；状态列会随系统语言本地化，因此只按列数和外部端口 0 判断监听。
-        if fields.len() != 5 || !fields[1].ends_with(&suffix) {
-            continue;
-        }
-        if !(fields[2].ends_with(":0") || fields[2].ends_with(":*")) {
-            continue;
-        }
-        if let Ok(pid) = fields[4].parse::<u32>() {
-            if pid != 0 && pid != std::process::id() && !pids.contains(&pid) {
-                pids.push(pid);
-            }
-        }
-    }
-    pids
-}
-
-#[cfg(not(target_os = "windows"))]
-fn listening_pids(port: u16) -> Vec<u32> {
-    let output = match hidden_command("lsof")
-        .args(["-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
-        .output()
-    {
-        Ok(output) => output,
-        Err(_) => return Vec::new(),
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.trim().parse::<u32>().ok())
-        .filter(|pid| *pid != std::process::id())
-        .collect()
-}
-
-fn force_kill_pid(pid: u32) {
-    #[cfg(target_os = "windows")]
-    let _ = hidden_command("taskkill")
-        .args(["/F", "/T", "/PID", &pid.to_string()])
-        .status();
-    #[cfg(not(target_os = "windows"))]
-    let _ = hidden_command("kill").args(["-9", &pid.to_string()]).status();
-}
-
-fn kill_stale_backend_processes() {
-    #[cfg(target_os = "windows")]
-    let _ = hidden_command("taskkill")
-        .args(["/F", "/T", "/IM", backend_binary_name()])
-        .status();
-    #[cfg(not(target_os = "windows"))]
-    let _ = hidden_command("pkill")
-        .args(["-9", "-x", backend_binary_name()])
-        .status();
-}
-
-// 强制释放后端占用的端口：结束残留后端及仍在监听这些端口的进程，并等待端口真正可用。
-fn force_release_backend_ports(port_file: &PathBuf) {
-    let ports = backend_ports(port_file);
-    kill_stale_backend_processes();
-    let deadline = Instant::now() + PORT_RELEASE_TIMEOUT;
-    loop {
-        let busy: Vec<u16> = ports.iter().copied().filter(|port| !port_is_free(*port)).collect();
-        if busy.is_empty() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            eprintln!("Backend ports still busy after release attempt: {busy:?}");
-            return;
-        }
-        for port in &busy {
-            for pid in listening_pids(*port) {
-                println!("Force killing process {pid} occupying port {port}");
-                force_kill_pid(pid);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
+// Closing the sole writer requests shutdown even when the parent disappears.
+// Never use a process name or a listening port as proof of ownership.
 fn stop_backend(app_state: &AppState) {
-    if let Some(mut child) = app_state.backend_process.lock().unwrap().take() {
-        force_kill_pid(child.id());
-        let _ = child.kill();
-        let _ = child.wait();
-        println!("Backend stopped");
+    let mut slot = app_state.backend_process.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut child) = slot.take() else { return };
+    drop(child.stdin.take());
+    let deadline = Instant::now() + BACKEND_STOP_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            _ => {
+                if let Err(err) = child.kill() {
+                    eprintln!("Backend {} stop failed: {err}", child.id());
+                }
+                break;
+            }
+        }
     }
-    // 开发模式的后端由 npm run dev:stack 管理，不在这里结束。
-    if cfg!(not(debug_assertions)) {
-        force_release_backend_ports(&app_state.port_file);
+    #[cfg(target_os = "windows")]
+    if let Some(job) = app_state.backend_job.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(job as _); }
     }
+    let _ = child.try_wait();
 }
 
 #[cfg(target_os = "windows")]
@@ -602,11 +505,16 @@ fn main() {
                     let backend_path = resource_dir.join(backend_binary_name());
 
                     std::fs::create_dir_all(&data_dir).expect("failed to create data directory");
-                    // 上次异常退出可能残留后端进程并占用端口，启动前先强制释放。
-                    force_release_backend_ports(&port_file);
+                    // The backend binds this port before opening the database.
+                    // Fail closed if a previous instance still owns it.
+                    TcpListener::bind(("0.0.0.0", DEVICE_TCP_PORT)).map_err(|err| {
+                        std::io::Error::new(err.kind(), format!("设备端口 38400 不可用，请检查旧服务端是否已退出。{err}"))
+                    })?;
 
                     let mut cmd = Command::new(&backend_path);
-                    cmd.current_dir(&resource_dir)
+                    cmd.stdin(Stdio::piped())
+                        .env("BOERLAN_PARENT_PIPE", "1")
+                        .current_dir(&resource_dir)
                         .env("APP_VERSION", &app_version)
                         .env("DATA_DIR", &data_dir)
                         .env("PORT_FILE", &port_file);
@@ -645,15 +553,21 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                let app_state: tauri::State<AppState> = window.state();
-                stop_backend(&app_state);
+            if window.label() == "main" && matches!(event,
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+            ) {
+                if let Some(state) = window.try_state::<AppState>() {
+                    stop_backend(&state);
+                }
+                if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                    window.app_handle().exit(0);
+                }
             }
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
+            if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
                 if let Some(app_state) = app.try_state::<AppState>() {
                     stop_backend(&app_state);
                 }

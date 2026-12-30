@@ -416,6 +416,8 @@ export default {
   data() {
     return {
       loading: false,
+      listSeq: 0,
+      listPending: false,
       groupTreeLoading: false,
       saving: false,
       moving: false,
@@ -1258,6 +1260,8 @@ export default {
       }
     },
     async loadDevices(options = {}) {
+      const seq = ++this.listSeq
+      this.listPending = true
       if (!options.silent) {
         this.loading = true
       }
@@ -1270,7 +1274,8 @@ export default {
           page: 1,
           pageSize: 5000
         }
-        const res = await this.$axios.get('/device/list', { params })
+        const res = await this.$axios.get('/device/list', { params, timeout: 7000 })
+        if (seq !== this.listSeq) return
         if (res.code === 0) {
           const payload = res.data || {}
           const list = Array.isArray(payload.list) ? payload.list : (Array.isArray(res.data) ? res.data : [])
@@ -1283,13 +1288,14 @@ export default {
       } catch (error) {
         console.error('加载设备列表失败', error)
       } finally {
-        if (!options.silent) {
+        if (seq === this.listSeq) {
+          this.listPending = false
           this.loading = false
         }
       }
     },
     autoRefreshDevices() {
-      if (this.loading || this.saving || this.moving) {
+      if (this.listPending || this.loading || this.saving || this.moving) {
         return
       }
       if (this.editDialogVisible || this.moveDialogVisible) {

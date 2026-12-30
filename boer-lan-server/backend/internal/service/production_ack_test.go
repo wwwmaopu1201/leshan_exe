@@ -17,7 +17,8 @@ type productionAckConn struct {
 	write func([]byte)
 }
 
-func (c productionAckConn) Write(p []byte) (int, error) { c.write(p); return len(p), nil }
+func (productionAckConn) SetWriteDeadline(time.Time) error { return nil }
+func (c productionAckConn) Write(p []byte) (int, error)    { c.write(p); return len(p), nil }
 
 func TestProductionAckRequiresCommittedRecord(t *testing.T) {
 	for _, old := range []bool{false, true} {

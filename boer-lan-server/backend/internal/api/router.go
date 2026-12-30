@@ -10,7 +10,8 @@ import (
 func SetupRouter(r *gin.Engine, db *gorm.DB, jwtSecret string, jwtExpire int, serverPort int, patternTransfer *service.PatternTransferService, connMgr *service.ConnectionManager) {
 	// API group
 	api := r.Group("/api")
-	api.Use(ValidateStatisticsDateRange())
+	api.Use(observeHTTP(db), ValidateStatisticsDateRange(), limitReports())
+	api.GET("/readyz", readiness(db))
 
 	// Initialize handlers
 	deviceHandler := NewDeviceHandler(db, connMgr)

@@ -326,6 +326,7 @@ export default {
         title: '工资明细',
         rows: []
       },
+      salaryRequestId: 0,
       hasLoadedSalaryStats: false
     }
   },
@@ -499,33 +500,22 @@ export default {
         deviceIds: ''
       }
     },
-    buildSalaryParams(overrides = {}) {
+    buildSalaryParams() {
       const deviceScopeParams = this.buildDeviceScopeParams()
       return {
         deviceName: this.searchForm.deviceKeyword,
-          startDate: this.searchForm.dateRange?.[0],
+        startDate: this.searchForm.dateRange?.[0],
         endDate: this.searchForm.dateRange?.[1],
         employeeId: this.searchForm.employeeId,
         employeeKeyword: this.searchForm.employeeKeyword,
         deviceId: deviceScopeParams.deviceId,
         deviceIds: deviceScopeParams.deviceIds,
-        fallbackLatest: 1,
         page: 1,
-        pageSize: 2000,
-        ...overrides
+        pageSize: 2000
       }
     },
     applySalaryResponse(res) {
       const rawList = res?.data?.list || []
-      if (res?.data?.fallbackRange?.startDate && res?.data?.fallbackRange?.endDate) {
-        this.searchForm.dateRange = [res.data.fallbackRange.startDate, res.data.fallbackRange.endDate]
-      } else if (rawList.length) {
-        const dates = rawList.map(row => row.date).filter(Boolean).sort()
-        if (dates.length && (!this.searchForm.dateRange?.[0] || !this.searchForm.dateRange?.[1])) {
-          this.searchForm.dateRange = [dates[0], dates[dates.length - 1]]
-        }
-      }
-
       this.summaryData = res?.data?.summary || { totalSalary: 0, totalPieces: 0, averageSalary: 0 }
       this.tableData = rawList
       this.scopedEmployeeOptions = this.resolveScopedEmployees(this.tableData)
@@ -541,19 +531,11 @@ export default {
       }
     },
     async fetchData() {
+      const requestId = ++this.salaryRequestId
       this.loading = true
       try {
-        let res = await getSalaryStats(this.buildSalaryParams())
-        if (res.code === 0 && !(res.data.list || []).length) {
-          const fallbackRes = await getSalaryStats(this.buildSalaryParams({
-            startDate: '1970-01-01',
-            endDate: '2999-12-31'
-          }))
-          if (fallbackRes.code === 0 && (fallbackRes.data.list || []).length) {
-            res = fallbackRes
-          }
-        }
-        if (res.code === 0) {
+        const res = await getSalaryStats(this.buildSalaryParams())
+        if (requestId === this.salaryRequestId && res.code === 0) {
           this.applySalaryResponse(res)
           this.$nextTick(() => {
             this.initCharts()
@@ -563,8 +545,10 @@ export default {
       } catch (error) {
         console.error('Failed to fetch salary stats:', error)
       } finally {
-        this.loading = false
-        this.hasLoadedSalaryStats = true
+        if (requestId === this.salaryRequestId) {
+          this.loading = false
+          this.hasLoadedSalaryStats = true
+        }
       }
     },
     applyLocalFilters(list) {

@@ -115,3 +115,22 @@ func (t *poolTransaction) finish() {
 
 func (t *poolTransaction) Commit() error   { defer t.finish(); return t.Tx.Commit() }
 func (t *poolTransaction) Rollback() error { defer t.finish(); return t.Tx.Rollback() }
+
+// Snapshot does not acquire a SQL connection, even if all readers are busy.
+type Snapshot struct {
+	Readers, ReaderLimit, Writers, Queued int
+	ReadWaits                             int64
+	ReadWaitMS                            int64
+}
+
+func Inspect(db *gorm.DB) Snapshot {
+	p, ok := db.ConnPool.(*Pool)
+	if !ok {
+		return Snapshot{}
+	}
+	r, w := p.readers.Stats(), p.writers.Stats()
+	p.queue.mu.Lock()
+	n := len(p.queue.waiting)
+	p.queue.mu.Unlock()
+	return Snapshot{r.InUse, r.MaxOpenConnections, w.InUse, n, r.WaitCount, r.WaitDuration.Milliseconds()}
+}

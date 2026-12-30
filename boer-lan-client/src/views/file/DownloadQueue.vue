@@ -63,7 +63,7 @@
         <div class="queue-note">
           <div class="queue-note-main">
             <i class="el-icon-info"></i>
-            <span>同一设备按队列顺序下发；设备缝纫中或关机时会等待，失败任务会在设备在线且空闲后自动重试。</span>
+            <span>同一设备按队列顺序下发；设备缝纫中或关机时会等待，失败任务可手动重试。下发中断后，请先核对设备再继续。</span>
           </div>
           <span class="queue-note-time">最后刷新 {{ lastUpdatedAt || '-' }}</span>
         </div>
@@ -351,10 +351,10 @@ export default {
     },
     async clearCompleted() {
       try {
-        await this.$confirm('确定清理已结束的下发任务记录吗？', this.$t('common.warning'), { type: 'warning' })
+        await this.$confirm('确定从队列移除已完成的下发任务吗？下发历史会保留。', this.$t('common.warning'), { type: 'warning' })
         const res = await clearCompletedDownloads()
         if (res.code === 0) {
-          this.$message.success(`已清理 ${res.data?.affected || 0} 条历史任务`)
+          this.$message.success(`已清理 ${res.data?.affected || 0} 条队列任务，历史保留`)
           this.fetchData()
         }
       } catch (error) {

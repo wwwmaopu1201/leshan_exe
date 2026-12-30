@@ -253,7 +253,11 @@ func virtualInterfacePenalty(name string) int {
 
 // GetDebugLogs 获取调试日志
 func (h *SystemHandler) GetDebugLogs(c *gin.Context) {
+	h = NewSystemHandler(requestDB(c, h.db), h.serverPort)
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "100"))
+	if limit < 1 || limit > 1000 {
+		limit = 1000
+	}
 	level := c.Query("level")
 
 	var logs []model.DebugLog
@@ -268,6 +272,9 @@ func (h *SystemHandler) GetDebugLogs(c *gin.Context) {
 		return
 	}
 
+	if queryFailed(c, nil) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": logs,
@@ -429,6 +436,9 @@ func (h *SystemHandler) SetServerConfig(c *gin.Context) {
 		return
 	}
 
+	if req.Key == debugOutputEnabledConfigKey {
+		service.InvalidateDebugOutput(h.db)
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"msg":  "配置已保存",
@@ -551,16 +561,32 @@ func (h *SystemHandler) PingDevice(c *gin.Context) {
 
 // GetSystemStats 获取系统统计信息
 func (h *SystemHandler) GetSystemStats(c *gin.Context) {
+	h = NewSystemHandler(requestDB(c, h.db), h.serverPort)
 	var deviceCount, userCount, operatorCount, employeeCount, groupCount int64
-	h.db.Model(&model.Device{}).Count(&deviceCount)
-	h.db.Model(&model.User{}).Count(&userCount)
-	h.db.Model(&model.Operator{}).Count(&operatorCount)
-	h.db.Model(&model.Employee{}).Count(&employeeCount)
-	h.db.Model(&model.Group{}).Count(&groupCount)
+	if queryFailed(c, h.db.Model(&model.Device{}).Count(&deviceCount).Error) {
+		return
+	}
+	if queryFailed(c, h.db.Model(&model.User{}).Count(&userCount).Error) {
+		return
+	}
+	if queryFailed(c, h.db.Model(&model.Operator{}).Count(&operatorCount).Error) {
+		return
+	}
+	if queryFailed(c, h.db.Model(&model.Employee{}).Count(&employeeCount).Error) {
+		return
+	}
+	if queryFailed(c, h.db.Model(&model.Group{}).Count(&groupCount).Error) {
+		return
+	}
 
 	var onlineDeviceCount int64
-	h.db.Model(&model.Device{}).Where("status IN ?", []string{"working", "idle"}).Count(&onlineDeviceCount)
+	if queryFailed(c, h.db.Model(&model.Device{}).Where("status IN ?", []string{"working", "idle"}).Count(&onlineDeviceCount).Error) {
+		return
+	}
 
+	if queryFailed(c, nil) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{

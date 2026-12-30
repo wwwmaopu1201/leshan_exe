@@ -9,13 +9,15 @@ export function getHomeStats() {
 }
 
 // 获取仪表盘数据
-export function getDashboardData(params = {}) {
+export function getDashboardData(params = {}, signal) {
   const query = typeof params === 'object' && params !== null
     ? params
     : { deviceId: params }
   return request({
     url: '/statistics/dashboard',
     method: 'get',
+    signal,
+    suppressErrorMessage: !!signal,
     params: query
   })
 }

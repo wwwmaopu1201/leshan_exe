@@ -48,6 +48,9 @@ func ValidateStatisticsDateRange() gin.HandlerFunc {
 
 // The home chart needs daily totals, not permission to read production details.
 func (h *StatisticsHandler) GetProductionTrend(c *gin.Context) {
+	scoped := *h
+	scoped.db = requestDB(c, h.db)
+	h = &scoped
 	start, end := effectiveStatsDateRange(c.Query("startDate"), c.Query("endDate"))
 	id, ids := h.scopeDeviceFilter(c, "", nil)
 	query := h.buildProductionStatsBaseQuery(start, end, id, ids)
@@ -72,6 +75,9 @@ func (h *StatisticsHandler) GetProductionTrend(c *gin.Context) {
 			key := day.Format("2006-01-02")
 			trend = append(trend, gin.H{"date": key, "pieces": values[key]})
 		}
+	}
+	if queryFailed(c, nil) {
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"productionTrend": trend}})
 }

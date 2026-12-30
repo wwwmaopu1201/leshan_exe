@@ -6,6 +6,7 @@
           <el-card shadow="never" class="panel-card panel-card--status">
             <div slot="header" class="panel-header">
               <span class="panel-title">设备状态统计</span>
+              <span v-if="stale" role="status" style="color:#b45309;font-size:12px">{{ stale }}未更新，数据可能已过期。上次完整刷新 {{ lastGood || '--' }}，正在重试</span>
             </div>
 
             <div class="status-grid">
@@ -247,6 +248,11 @@ export default {
       productionTrend: [],
       charts: {},
       pageRefreshing: false,
+      lastGood: '',
+      stale: '',
+      failures: 0,
+      retryAt: 0,
+      trendSeq: 0,
       refreshTimer: null,
       activeUsageTab: 'device',
       productionRange: '7d',
@@ -556,25 +562,34 @@ export default {
       if (this.pageRefreshing) return
       this.pageRefreshing = true
       try {
-        await Promise.all([
-          this.fetchHomeStats(),
-          this.fetchDeviceCatalog(),
-          this.fetchGroupCatalog(),
-          this.fetchProductionTrend()
-        ])
+        const jobs = [
+          ['首页统计', this.fetchHomeStats],
+          ['设备列表', this.fetchDeviceCatalog],
+          ['设备分组', this.fetchGroupCatalog],
+          ['产量趋势', this.fetchProductionTrend]
+        ]
+        const failed = await Promise.all(jobs.map(async ([label, run]) => {
+          try {
+            await run.call(this)
+            return ''
+          } catch (error) {
+            console.error(label, error)
+            return label
+          }
+        }))
+        if (this._isDestroyed) return
+        this.stale = failed.filter(Boolean).join('、')
+        this.failures = this.stale ? Math.min(this.failures + 1, 3) : 0
+        this.retryAt = this.failures ? Date.now() + 5000 * 2 ** (this.failures - 1) : 0
+        if (!this.stale) this.lastGood = new Date().toLocaleTimeString()
         this.refreshCharts()
-      } catch (error) {
-        console.error('Failed to load home page data:', error)
-        this.homeStats = { totalDevices: 0, onlineDevices: 0, workingDevices: 0, offlineDevices: 0, alarmDevices: 0, patternUsage: [], deviceUsage: [], runningStatusByHour: [], productionByDay: [] }
-        this.productionTrend = []
-        this.refreshCharts()
-      } finally { this.pageRefreshing = false }
+      } finally {
+        this.pageRefreshing = false
+      }
     },
     async fetchHomeStats() {
       const res = await getHomeStats()
-      if (res.code !== 0 || !res.data) {
-        return
-      }
+      if (res.code !== 0 || !res.data) throw new Error('统计数据不可用')
 
       this.homeStats = {
         totalDevices: this.toNumber(res.data.totalDevices),
@@ -589,35 +604,21 @@ export default {
       }
     },
     async fetchDeviceCatalog() {
-      try {
-        const res = await getDeviceList({
-          page: 1,
-          pageSize: 2000
-        })
-        if (res.code !== 0 || !res.data) {
-          return
-        }
-        this.deviceCatalog = res.data.list || []
-      } catch (error) {
-        this.deviceCatalog = []
-      }
+      const res = await getDeviceList({ page: 1, pageSize: 2000 })
+      if (res.code !== 0 || !Array.isArray(res.data?.list)) throw new Error('设备列表不可用')
+      this.deviceCatalog = res.data.list
     },
     async fetchGroupCatalog() {
-      try {
-        const res = await getDeviceGroups()
-        if (res.code !== 0 || !Array.isArray(res.data)) {
-          return
-        }
-        this.groupCatalog = res.data || []
-      } catch (error) {
-        this.groupCatalog = []
-      }
+      const res = await getDeviceGroups()
+      if (res.code !== 0 || !Array.isArray(res.data)) throw new Error('设备分组不可用')
+      this.groupCatalog = res.data
     },
     async fetchProductionTrend() {
       if (!this.productionStartDate || !this.productionEndDate) {
         return
       }
 
+      const seq = ++this.trendSeq
       const res = await getProductionTrend({
         startDate: this.productionStartDate,
         endDate: this.productionEndDate,
@@ -625,16 +626,14 @@ export default {
         pageSize: 10
       })
 
-      if (res.code !== 0 || !res.data) {
-        return
-      }
+      if (res.code !== 0 || !res.data) throw new Error('统计数据不可用')
 
-      this.productionTrend = res.data.productionTrend || []
+      if (seq === this.trendSeq) this.productionTrend = res.data.productionTrend || []
     },
     startAutoRefresh() {
       this.stopAutoRefresh()
       this.refreshTimer = window.setInterval(() => {
-        this.fetchPageData()
+        if (Date.now() >= this.retryAt) this.fetchPageData()
       }, 5000)
     },
     stopAutoRefresh() {
@@ -654,7 +653,7 @@ export default {
       if (shouldFetch) {
         this.fetchProductionTrend().then(() => {
           this.initProductionChart()
-        })
+        }).catch(() => { this.stale = '产量趋势' })
       }
     },
     handleProductionDateChange() {
@@ -673,7 +672,7 @@ export default {
       this.productionRange = 'custom'
       this.fetchProductionTrend().then(() => {
         this.initProductionChart()
-      })
+      }).catch(() => { this.stale = '产量趋势' })
     },
     refreshCharts() {
       this.$nextTick(() => {

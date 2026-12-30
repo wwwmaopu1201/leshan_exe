@@ -24,6 +24,10 @@ import (
 // Opt-in regression for a static customer snapshot. Always copy both database
 // and WAL before opening SQLite; the supplied source is never opened for writes.
 func TestCustomerSnapshotQueriesDuringWriteBacklog(t *testing.T) {
+	verifyAPIReadsDuringWriteBacklog(t, openCustomerCopy(t))
+}
+
+func copyCustomerDB(t *testing.T) string {
 	source := os.Getenv("BOER_TEST_CUSTOMER_DB")
 	if source == "" {
 		t.Skip("set BOER_TEST_CUSTOMER_DB to a static customer snapshot")
@@ -52,16 +56,21 @@ func TestCustomerSnapshotQueriesDuringWriteBacklog(t *testing.T) {
 			t.Fatal(closeErr)
 		}
 	}
+	return dest
+}
+
+func openCustomerCopy(t *testing.T) *gorm.DB {
+	dest := copyCustomerDB(t)
 	database, err := openSQLiteDatabase(dest, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeDatabase(database)
+	t.Cleanup(func() { closeDatabase(database) })
 	var integrity string
 	if err := database.Raw("PRAGMA quick_check").Scan(&integrity).Error; err != nil || integrity != "ok" {
 		t.Fatalf("snapshot integrity=%s err=%v", integrity, err)
 	}
-	verifyAPIReadsDuringWriteBacklog(t, database)
+	return database
 }
 
 func TestSQLiteAPIReadsDuringWriteBacklog(t *testing.T) {
@@ -165,5 +174,52 @@ func verifyAPIReadsDuringWriteBacklog(t *testing.T, database *gorm.DB) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("customer backfill ignored cancellation")
+	}
+}
+
+func TestCustomerTransferUpgrade(t *testing.T) {
+	oldConfig, oldDB := config, db
+	defer func() { config, db = oldConfig, oldDB }()
+	dest := copyCustomerDB(t)
+	t.Setenv("DB_PATH", dest)
+	config = defaultConfig()
+	snapshot := func(database *gorm.DB) map[string]int64 {
+		counts := map[string]int64{}
+		for _, table := range []string{"devices", "users", "employees", "patterns", "production_records", "salary_records", "debug_logs", "download_tasks", "upload_tasks"} {
+			var count int64
+			if err := database.Table(table).Count(&count).Error; err != nil {
+				t.Fatal(err)
+			}
+			counts[table] = count
+		}
+		return counts
+	}
+	initial, err := openSQLiteDatabase(dest, &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(initial)
+	if err := closeDatabase(initial); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		start := time.Now()
+		initDB()
+		t.Logf("startup %d took %v", i, time.Since(start))
+		if err := service.BackfillTransferHistory(db); err != nil {
+			t.Fatal(err)
+		}
+		for name, count := range snapshot(db) {
+			if count != before[name] {
+				t.Errorf("%s rows %d -> %d", name, before[name], count)
+			}
+		}
+		var n int64
+		if err := db.Table("transfer_history").Count(&n).Error; err != nil || n != before["download_tasks"]+before["upload_tasks"] {
+			t.Fatalf("history=%d err=%v", n, err)
+		}
+		if err := closeDatabase(db); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

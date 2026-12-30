@@ -1601,29 +1601,7 @@ func (h *PatternHandler) DownloadToDevice(c *gin.Context) {
 		return
 	}
 
-	userID := c.GetUint("userId")
-	for _, deviceID := range req.DeviceIDs {
-		task := model.DownloadTask{
-			PatternID:  req.PatternID,
-			DeviceID:   deviceID,
-			Status:     "waiting",
-			Progress:   0,
-			Message:    "等待下发",
-			OperatorID: userID,
-		}
-		if err := h.db.Create(&task).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"code":    500,
-				"message": "创建下发任务失败",
-			})
-			return
-		}
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-	})
+	h.enqueueDownloads(c, []uint{req.PatternID}, req.DeviceIDs)
 }
 
 func (h *PatternHandler) BatchDownload(c *gin.Context) {
@@ -1754,31 +1732,7 @@ func (h *PatternHandler) BatchDownload(c *gin.Context) {
 		}
 	}
 
-	userID := c.GetUint("userId")
-	for _, patternID := range req.PatternIDs {
-		for _, deviceID := range req.DeviceIDs {
-			task := model.DownloadTask{
-				PatternID:  patternID,
-				DeviceID:   deviceID,
-				Status:     "waiting",
-				Progress:   0,
-				Message:    "等待下发",
-				OperatorID: userID,
-			}
-			if err := h.db.Create(&task).Error; err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{
-					"code":    500,
-					"message": "创建下发任务失败",
-				})
-				return
-			}
-		}
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-	})
+	h.enqueueDownloads(c, req.PatternIDs, req.DeviceIDs)
 }
 
 func zeroSizePatternDownloadMessage(patterns []model.Pattern) string {
@@ -1931,7 +1885,10 @@ func (h *PatternHandler) buildDownloadTaskList(tasks []model.DownloadTask) []gin
 
 func (h *PatternHandler) GetDownloadQueue(c *gin.Context) {
 	query := h.db.Model(&model.DownloadTask{})
-	scope := h.getCurrentUserScope(c)
+	scope, ok := h.transferScope(c)
+	if !ok {
+		return
+	}
 
 	if !scope.All {
 		allowedDeviceIDs, err := h.queryScopedDeviceIDs(scope)
@@ -1992,8 +1949,18 @@ func (h *PatternHandler) GetDownloadQueue(c *gin.Context) {
 		query = query.Where("device_id IN ?", deviceIDs)
 	}
 
+	var total int64
+	paged := c.Query("page") != ""
+	if paged {
+		page, size := parsePagination(c)
+		if err := query.Count(&total).Error; err != nil {
+			transferError(c, "统计下发任务失败", err)
+			return
+		}
+		query = query.Offset((page - 1) * size).Limit(size)
+	}
 	var tasks []model.DownloadTask
-	if err := query.Order("created_at DESC").Find(&tasks).Error; err != nil {
+	if err := query.Order("created_at DESC,id DESC").Find(&tasks).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"code":    500,
 			"message": "查询下发队列失败",
@@ -2002,17 +1969,24 @@ func (h *PatternHandler) GetDownloadQueue(c *gin.Context) {
 	}
 
 	list := h.buildDownloadTaskList(tasks)
+	if !paged {
+		total = int64(len(list))
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
 			"list":  list,
-			"total": len(list),
+			"total": total,
 		},
 		"message": "success",
 	})
 }
 
 func (h *PatternHandler) GetDownloadLog(c *gin.Context) {
+	if h.db.Dialector.Name() == "sqlite" {
+		h.transferHistory(c, "download")
+		return
+	}
 	query := h.db.Model(&model.DownloadTask{})
 	scope := h.getCurrentUserScope(c)
 
